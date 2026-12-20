@@ -4,7 +4,7 @@
 //! Walls between the camera and the room are hidden automatically (a
 //! "dollhouse" cut-away), so the inside is always visible from any angle.
 
-use crate::app::RGLightApp;
+use crate::app::{Layer, RGLightApp};
 use crate::plan::{false_colour, legend};
 use calc::radiosity::{RadiositySolution, Surface};
 use calc::GridResult;
@@ -336,10 +336,9 @@ fn v3(d: DVec3) -> Vec3 {
     d.as_vec3()
 }
 
-/// Mesh of the room coloured by electric light (maintained lx) or, with
-/// `daylight`, by the daylight factor (%).
-fn build_mesh(app: &RGLightApp, sol: &RadiositySolution, view: &View3d, daylight: bool) -> Mesh {
-    let mf = if daylight { 1.0 } else { app.room.maintenance_factor };
+/// Mesh of the room coloured by the shown layer: maintained lx, daylight factor (%) or sunlight (lx).
+fn build_mesh(app: &RGLightApp, sol: &RadiositySolution, view: &View3d, layer: Layer) -> Mesh {
+    let mf = if layer == Layer::Electric { app.room.maintenance_factor } else { 1.0 };
     let is_opening = |s: Surface| matches!(s, Surface::Opening(_));
     let glass = Rgba::from_rgb(0.55, 0.74, 0.92);
     let display_reflectance = |s: Surface| app.display_reflectance(s);
@@ -354,7 +353,7 @@ fn build_mesh(app: &RGLightApp, sol: &RadiositySolution, view: &View3d, daylight
             entry.1 += 1;
         }
     }
-    let workplane = shown_grid(app, daylight).filter(|_| view.show_workplane);
+    let workplane = shown_grid(app, layer).filter(|_| view.show_workplane);
     // Colour scale: the 98th percentile of surface illuminance (by area), so a few
     // small hot spots, such as a wall right beside a luminaire, do not wash out the rest.
     let mut by_lux: Vec<(f64, f64)> =
@@ -518,16 +517,18 @@ pub fn view_3d(ui: &mut egui::Ui, app: &mut RGLightApp, frame: &eframe::Frame) {
     let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::drag());
     let rect = resp.rect;
     app.view3d.last_rect = rect;
-    let daylight = app.show_daylight && app.daylight.is_some();
+    let layer = app.shown_layer();
     // Hold the solution locally so the view settings can change below.
-    let day = app.daylight.as_ref().filter(|_| daylight).map(|d| d.solution.clone());
+    let day = app.daylight.as_ref().filter(|_| layer == Layer::DaylightFactor).map(|d| d.solution.clone());
+    let sun = app.sun.as_ref().filter(|_| layer == Layer::Sunlight).map(|s| s.solution.clone());
     let electric = app.solution.clone();
-    let sol: &RadiositySolution = match (&day, &electric) {
-        (Some(d), _) => &d.radiosity,
-        (None, Some(s)) => s,
-        (None, None) => {
-            let msg = if app.daylight.is_some() {
-                "No luminaires yet: choose “Daylight factor” above, or import a luminaire file"
+    let sol: &RadiositySolution = match (&day, &sun, &electric) {
+        (Some(d), _, _) => &d.radiosity,
+        (None, Some(s), _) => &s.radiosity,
+        (None, None, Some(s)) => s,
+        (None, None, None) => {
+            let msg = if app.daylight.is_some() || app.sun.is_some() {
+                "No luminaires yet: choose a daylight view above, or import a luminaire file"
             } else {
                 "Import a luminaire file (IES or EULUMDAT) to start"
             };
@@ -572,7 +573,7 @@ pub fn view_3d(ui: &mut egui::Ui, app: &mut RGLightApp, frame: &eframe::Frame) {
     let proj = Mat4::perspective_rh(45f32.to_radians(), aspect, distance * 0.01, distance * 10.0);
     let view = Mat4::look_at_rh(eye, target, Vec3::Z);
 
-    let mesh = build_mesh(app, sol, &app.view3d, daylight);
+    let mesh = build_mesh(app, sol, &app.view3d, layer);
     let gpu = app.view3d.gpu.get_or_insert_with(|| Gpu::new(rs));
     let id = gpu.ensure_target(rs, size);
     gpu.render(rs, proj * view, eye, &mesh.vertices, &mesh.indices);
@@ -587,13 +588,24 @@ pub fn view_3d(ui: &mut egui::Ui, app: &mut RGLightApp, frame: &eframe::Frame) {
         let y = 1.0 - (pos.y - rect.top()) / rect.height() * 2.0;
         let near = inv.project_point3(Vec3::new(x, y, 0.0)).as_dvec3();
         let far = inv.project_point3(Vec3::new(x, y, 1.0)).as_dvec3();
-        let hit = pick(app, sol, eye.as_dvec3(), near, (far - near).normalize(), daylight);
+        let hit = pick(app, sol, eye.as_dvec3(), near, (far - near).normalize(), layer);
         if let Some(hit) = hit.as_ref().filter(|h| h.opening) {
             resp.clone().on_hover_ui_at_pointer(|ui| {
                 ui.strong(&hit.what);
                 ui.label(RichText::new("lets daylight in").weak());
             });
-        } else if let Some(hit) = hit.as_ref().filter(|_| daylight)
+        } else if let Some(hit) = hit.as_ref().filter(|_| layer == Layer::Sunlight)
+            && let Some((s, d, r)) = app.sunlight_at(hit.point + hit.normal * 1e-6, hit.normal)
+        {
+            resp.clone().on_hover_ui_at_pointer(|ui| {
+                ui.strong(&hit.what);
+                let p = hit.point;
+                ui.label(format!("x {:.2}  y {:.2}  z {:.2} m", p.x, p.y, p.z));
+                ui.label(RichText::new(format!("E = {:.0} lx", s + d + r)).monospace().strong());
+                ui.label(if s > 0.0 { format!("direct sun {s:.0} lx") } else { "in shade".to_string() });
+                ui.label(format!("sky and ground {d:.0} + reflected {r:.0} lx"));
+            });
+        } else if let Some(hit) = hit.as_ref().filter(|_| layer == Layer::DaylightFactor)
             && let Some((direct, reflected)) = app.daylight_at(hit.point + hit.normal * 1e-6, hit.normal)
         {
             resp.clone().on_hover_ui_at_pointer(|ui| {
@@ -637,7 +649,7 @@ pub fn view_3d(ui: &mut egui::Ui, app: &mut RGLightApp, frame: &eframe::Frame) {
     }
     if app.view3d.shading == Shading::FalseColour {
         let bar = Rect::from_min_size(Pos2::new(rect.right() - 62.0, rect.top() + 36.0), Vec2::new(16.0, rect.height() - 72.0));
-        legend(&painter, bar, mesh.scale_max, if daylight { "%" } else { "lx" }, Color32::from_gray(220));
+        legend(&painter, bar, mesh.scale_max, layer.unit(), Color32::from_gray(220));
     }
 }
 
@@ -654,13 +666,17 @@ struct Hit {
 }
 
 /// The workplane grid for the light being shown.
-fn shown_grid(app: &RGLightApp, daylight: bool) -> Option<&GridResult> {
-    if daylight { app.daylight.as_ref().map(|d| &d.grid) } else { app.result.as_ref() }
+fn shown_grid(app: &RGLightApp, layer: Layer) -> Option<&GridResult> {
+    match layer {
+        Layer::Electric => app.result.as_ref(),
+        Layer::DaylightFactor => app.daylight.as_ref().map(|d| &d.grid),
+        Layer::Sunlight => app.sun.as_ref().map(|s| &s.grid),
+    }
 }
 
 /// Nearest visible surface along a ray, using the same rule as the shader
 /// (surfaces are hidden when seen from behind).
-fn pick(app: &RGLightApp, sol: &RadiositySolution, eye: DVec3, origin: DVec3, dir: DVec3, daylight: bool) -> Option<Hit> {
+fn pick(app: &RGLightApp, sol: &RadiositySolution, eye: DVec3, origin: DVec3, dir: DVec3, layer: Layer) -> Option<Hit> {
     let mut best: Option<(f64, Hit)> = None;
     let mut consider = |t: f64, hit: Hit| {
         if best.as_ref().is_none_or(|(bt, _)| t < *bt) {
@@ -692,7 +708,7 @@ fn pick(app: &RGLightApp, sol: &RadiositySolution, eye: DVec3, origin: DVec3, di
         }
     }
     if app.view3d.show_workplane
-        && let Some(r) = shown_grid(app, daylight)
+        && let Some(r) = shown_grid(app, layer)
     {
         let g = &app.grid;
         if dir.z.abs() > 1e-12 {

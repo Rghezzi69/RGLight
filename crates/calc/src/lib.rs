@@ -6,6 +6,7 @@
 //! any outline, with furniture, come from [`radiosity`].
 
 pub mod daylight;
+pub mod sun;
 pub mod geometry;
 pub mod metrics;
 pub mod radiosity;

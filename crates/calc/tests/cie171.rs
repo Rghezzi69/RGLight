@@ -574,3 +574,107 @@ fn tc11_interreflected_daylight_balance() {
     println!("  absorbed {absorbed:.2} lm, left through the window {leaving:.2} lm");
     assert!(worst < 0.02, "worst error {:.3} %", worst * 100.0);
 }
+
+// ------------------------------------------------- 12–14. sun position and sunlight
+
+use calc::sun;
+
+/// Sun position against astronomical references: the obliquity of the ecliptic (the
+/// solstice declination), the yearly extremes of the equation of time, and the noon
+/// altitude 90° − |φ − δ| at several latitudes.
+#[test]
+fn tc12_sun_position() {
+    let mut t = Table::new("TC12 sun position (degrees, minutes)");
+    // Obliquity for 2026 (Meeus: 23.4392911° − 0.0130042° per Julian century from J2000).
+    let obliquity = 23.439_291_1 - 0.013_004_2 * 0.2697;
+    let max_decl = (0..5 * 24 * 4)
+        .map(|k| sun::position(0.0, 0.0, 2026, 6, 19, k as f64 / 4.0).declination_deg)
+        .fold(f64::MIN, f64::max);
+    t.add("June solstice declination = obliquity", obliquity, max_decl);
+    // Equation of time: about −14.2 min in mid-February and +16.4 min early in November
+    // (US Naval Observatory; values vary by a few seconds between years).
+    let eot = |m: u32, d: u32| sun::position(0.0, 0.0, 2026, m, d, 12.0).equation_of_time_min;
+    let feb = (1..=28).map(|d| eot(2, d)).fold(f64::MAX, f64::min);
+    let nov = (20..=31).map(|d| eot(10, d)).chain((1..=15).map(|d| eot(11, d))).fold(f64::MIN, f64::max);
+    t.add("equation of time, February minimum (min)", -14.2, feb);
+    t.add("equation of time, November maximum (min)", 16.4, nov);
+    for (lat, m, d) in [(51.5, 6, 21), (-33.9, 12, 21), (0.0, 3, 20), (60.0, 12, 21), (-12.5, 9, 1)] {
+        // The highest altitude of the day, searched by the minute.
+        let (best, decl) = (0..1440)
+            .map(|k| sun::position(lat, 0.0, 2026, m, d, k as f64 / 60.0))
+            .map(|p| (p.altitude_deg, p.declination_deg))
+            .fold((f64::MIN, 0.0), |a, b| if b.0 > a.0 { b } else { a });
+        t.add(format!("noon altitude, latitude {lat}°, {d}/{m}"), 90.0 - (lat - decl).abs(), best);
+    }
+    let worst = t.finish();
+    // The equation-of-time references are rounded to 0.1 min (0.7 %).
+    assert!(worst < 0.01, "worst error {:.3} %", worst * 100.0);
+}
+
+/// Direction of the sun from altitude and azimuth (east of north).
+fn sun_vector(alt: f64, az: f64) -> DVec3 {
+    let (a, b) = (alt.to_radians(), az.to_radians());
+    DVec3::new(b.sin() * a.cos(), b.cos() * a.cos(), a.sin())
+}
+
+/// Floor integral of a function over x 0–6, y 0–`w`, by the midpoint rule.
+fn floor_integral(w: f64, f: impl Fn(DVec3) -> f64) -> f64 {
+    let (nx, ny) = (1200, (w * 200.0) as usize);
+    let (dx, dy) = (6.0 / nx as f64, w / ny as f64);
+    let mut sum = 0.0;
+    for i in 0..nx {
+        for j in 0..ny {
+            sum += f(DVec3::new((i as f64 + 0.5) * dx, (j as f64 + 0.5) * dy, 0.0));
+        }
+    }
+    sum * dx * dy
+}
+
+/// Sun through an unglazed rooflight (2 × 1 m at 3 m), sun 60° high in the east. Points:
+/// the sunlit patch is the opening shifted by 3 m / tan 60° away from the sun, lit at
+/// E = Edn·sin 60°. Flux: everything entering, Edn·sin 60°·2 m², lands on the floor.
+#[test]
+fn tc13_sun_through_a_rooflight() {
+    let d = Daylight::new(&roof_scene(1.0, false), DaylightSettings::default());
+    let s = sun_vector(60.0, 90.0);
+    let shift = 3.0 / 60f64.to_radians().tan();
+    let lit = 60f64.to_radians().sin();
+    let mut t = Table::new("TC13 sun through a rooflight, per lx of direct normal illuminance");
+    for (x, y, inside) in [(3.0, 2.0, true), (2.0 + 0.01, 1.5 + 0.01, true), (4.0 - 0.01, 2.5 - 0.01, true), (3.0, 1.45, false), (4.05, 2.0, false)] {
+        let p = DVec3::new(x - shift, y, 0.0);
+        t.add(format!("floor ({:.2}, {y:.2}) {}", x - shift, if inside { "in the patch" } else { "outside" }), if inside { lit } else { 0.0 }, d.sun_at(p, DVec3::Z, s, None));
+    }
+    t.add("flux on the floor = sin 60° × 2 m²", lit * 2.0, floor_integral(4.0, |p| d.sun_at(p, DVec3::Z, s, None)));
+    let worst = t.finish();
+    assert!(worst < 2e-3, "worst error {:.3} %", worst * 100.0);
+}
+
+/// Sun through a glazed window (2 × 1.2 m, τ 0.7 at normal incidence, clear glass) in the
+/// south wall, sun 40° high in the south. The patch on the floor runs from y = 1 m/tan 40°
+/// to 2.2 m/tan 40°, lit at E = Edn·τ(40°)·sin 40°; flux in = Edn·τ(40°)·cos 40°·2.4 m².
+#[test]
+fn tc14_sun_through_a_glazed_window() {
+    let d = Daylight::new(&facade_scene(0.7, true), DaylightSettings::default());
+    let s = sun_vector(40.0, 180.0);
+    // Textbook Fresnel transmittance of a pane, n = 1.52, multiple reflections, no absorption.
+    let pane = |i: f64| {
+        let (ci, st) = (i.cos(), i.sin() / 1.52);
+        let ct = (1.0 - st * st).sqrt();
+        let rs = ((ci - 1.52 * ct) / (ci + 1.52 * ct)).powi(2);
+        let rp = ((ct - 1.52 * ci) / (ct + 1.52 * ci)).powi(2);
+        0.5 * ((1.0 - rs) / (1.0 + rs) + (1.0 - rp) / (1.0 + rp))
+    };
+    let alt = 40f64.to_radians();
+    let tau = 0.7 * pane(alt) / pane(0.0);
+    let (y0, y1) = (1.0 / alt.tan(), 2.2 / alt.tan());
+    let mut t = Table::new("TC14 sun through a glazed window, per lx of direct normal illuminance");
+    for (x, y, inside) in [(2.0, (y0 + y1) / 2.0, true), (1.01, y0 + 0.01, true), (2.99, y1 - 0.01, true), (2.0, y0 - 0.02, false), (3.02, 2.0, false)] {
+        t.add(format!("floor ({x:.2}, {y:.2}) {}", if inside { "in the patch" } else { "outside" }), if inside { tau * alt.sin() } else { 0.0 }, d.sun_at(DVec3::new(x, y, 0.0), DVec3::Z, s, None));
+    }
+    // A point on the back wall the sun cannot reach, and one facing away from the sun.
+    t.add("back wall (3, 5, 1.5) facing the window, out of reach", 0.0, d.sun_at(DVec3::new(3.0, 5.0, 1.5), -DVec3::Y, s, None));
+    t.add("floor point under the window, facing down", 0.0, d.sun_at(DVec3::new(2.0, 2.0, 0.0), -DVec3::Z, s, None));
+    t.add("flux on the floor = τ cos 40° × 2.4 m²", tau * alt.cos() * 2.4, floor_integral(5.0, |p| d.sun_at(p, DVec3::Z, s, None)));
+    let worst = t.finish();
+    assert!(worst < 2e-3, "worst error {:.3} %", worst * 100.0);
+}

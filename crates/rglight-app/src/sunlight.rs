@@ -1,0 +1,335 @@
+//! Sunlight at a chosen place, date and time: the settings the user edits, the panel,
+//! and the results of the calculation.
+
+use calc::daylight::{Moment, MomentSolution, Sky};
+use calc::sun::{self, SkyCondition, SunPosition};
+use calc::GridResult;
+use eframe::egui::{self, RichText};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+/// Sky outdoors at the chosen moment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum SunSky {
+    #[default]
+    Clear,
+    PartlyCloudy,
+    Overcast,
+}
+
+impl SunSky {
+    pub const ALL: [SunSky; 3] = [SunSky::Clear, SunSky::PartlyCloudy, SunSky::Overcast];
+
+    fn condition(self) -> SkyCondition {
+        match self {
+            SunSky::Clear => SkyCondition::Clear,
+            SunSky::PartlyCloudy => SkyCondition::PartlyCloudy,
+            SunSky::Overcast => SkyCondition::Overcast,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        self.condition().name()
+    }
+}
+
+/// A city with its standard time zone (hours ahead of UTC, without daylight saving).
+pub struct Place {
+    pub name: &'static str,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub utc_offset: f64,
+}
+
+const fn place(name: &'static str, latitude: f64, longitude: f64, utc_offset: f64) -> Place {
+    Place { name, latitude, longitude, utc_offset }
+}
+
+pub const PLACES: &[Place] = &[
+    place("Adelaide", -34.93, 138.60, 9.5),
+    place("Auckland", -36.85, 174.76, 12.0),
+    place("Brisbane", -27.47, 153.03, 10.0),
+    place("Darwin", -12.46, 130.84, 9.5),
+    place("Hobart", -42.88, 147.33, 10.0),
+    place("Melbourne", -37.81, 144.96, 10.0),
+    place("Perth", -31.95, 115.86, 8.0),
+    place("Sydney", -33.87, 151.21, 10.0),
+    place("Wellington", -41.29, 174.78, 12.0),
+    place("Singapore", 1.35, 103.82, 8.0),
+    place("Hong Kong", 22.32, 114.17, 8.0),
+    place("Tokyo", 35.68, 139.69, 9.0),
+    place("Dubai", 25.20, 55.27, 4.0),
+    place("Johannesburg", -26.20, 28.05, 2.0),
+    place("London", 51.51, -0.13, 0.0),
+    place("Paris", 48.86, 2.35, 1.0),
+    place("Berlin", 52.52, 13.40, 1.0),
+    place("Rome", 41.90, 12.50, 1.0),
+    place("Stockholm", 59.33, 18.07, 1.0),
+    place("New York", 40.71, -74.01, -5.0),
+    place("Chicago", 41.88, -87.63, -6.0),
+    place("Los Angeles", 34.05, -118.24, -8.0),
+    place("Vancouver", 49.28, -123.12, -8.0),
+    place("São Paulo", -23.55, -46.63, -3.0),
+];
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SunInputs {
+    /// Calculate sunlight (it costs about as much as the daylight factor).
+    pub enabled: bool,
+    /// Name of the place, for display; "" when the coordinates were typed in.
+    pub place: String,
+    /// Degrees, north and east positive.
+    pub latitude: f64,
+    pub longitude: f64,
+    /// Clock time zone, hours ahead of UTC (add 1 for daylight saving).
+    pub utc_offset: f64,
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+    /// Local clock time, hours after midnight.
+    pub hour: f64,
+    /// Direction of north on the plan, clockwise from straight up.
+    pub north_deg: f64,
+    pub sky: SunSky,
+}
+
+impl Default for SunInputs {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            place: "Sydney".into(),
+            latitude: -33.87,
+            longitude: 151.21,
+            utc_offset: 10.0,
+            year: 2026,
+            month: 6,
+            day: 21,
+            hour: 12.0,
+            north_deg: 0.0,
+            sky: SunSky::Clear,
+        }
+    }
+}
+
+impl SunInputs {
+    pub fn position(&self) -> SunPosition {
+        sun::position(self.latitude, self.longitude, self.year, self.month, self.day, self.hour - self.utc_offset)
+    }
+
+    pub fn sunrise_sunset(&self) -> Option<(f64, f64)> {
+        sun::sunrise_sunset(self.latitude, self.longitude, self.year, self.month, self.day, self.utc_offset)
+    }
+
+    /// The moment for the calculation; the diffuse sky uses the CIE overcast distribution
+    /// for an overcast sky and a uniform one otherwise.
+    pub fn moment(&self, ground_reflectance: f64) -> Moment {
+        let p = self.position();
+        let (direct_normal, diffuse_horizontal) = self.sky.condition().outdoor(p.altitude_deg);
+        Moment {
+            sun: (p.altitude_deg > 0.0).then(|| sun::direction(&p, self.north_deg)),
+            direct_normal,
+            diffuse_horizontal,
+            sky: if self.sky == SunSky::Overcast { Sky::CieOvercast } else { Sky::Uniform },
+            ground_reflectance,
+        }
+    }
+
+    pub fn date_text(&self) -> String {
+        format!("{} {} {}", self.day, MONTHS[(self.month.clamp(1, 12) - 1) as usize], self.year)
+    }
+
+    pub fn place_text(&self) -> String {
+        let ns = if self.latitude >= 0.0 { "N" } else { "S" };
+        let ew = if self.longitude >= 0.0 { "E" } else { "W" };
+        let coords = format!("{:.2}° {ns}, {:.2}° {ew}", self.latitude.abs(), self.longitude.abs());
+        if self.place.is_empty() { coords } else { format!("{} ({coords})", self.place) }
+    }
+}
+
+/// Clock time as h:mm.
+pub fn clock(hour: f64) -> String {
+    let m = (hour.rem_euclid(24.0) * 60.0).round() as i64 % 1440;
+    format!("{}:{:02}", m / 60, m % 60)
+}
+
+/// "UTC+10", "UTC−3:30".
+pub fn zone(offset: f64) -> String {
+    let sign = if offset < 0.0 { "−" } else { "+" };
+    let m = (offset.abs() * 60.0).round() as i64;
+    if m % 60 == 0 { format!("UTC{sign}{}", m / 60) } else { format!("UTC{sign}{}:{:02}", m / 60, m % 60) }
+}
+
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Sunlight results at the chosen moment.
+pub struct SunResults {
+    pub solution: Arc<MomentSolution>,
+    /// Sun, sky and reflected light (lx) on the workplane grid.
+    pub grid: GridResult,
+    /// Share of the workplane points in direct sun (0–1).
+    pub sunlit: f64,
+    pub max_sun: f64,
+    pub position: SunPosition,
+}
+
+impl SunResults {
+    pub fn new(solution: Arc<MomentSolution>, grid: GridResult, sun_grid: &GridResult, position: SunPosition) -> Self {
+        let v: Vec<f64> = sun_grid.values.iter().copied().filter(|x| x.is_finite()).collect();
+        let sunlit = if v.is_empty() { 0.0 } else { v.iter().filter(|&&x| x > 1e-6).count() as f64 / v.len() as f64 };
+        let max_sun = v.iter().copied().fold(0.0, f64::max);
+        Self { solution, grid, sunlit, max_sun, position }
+    }
+}
+
+/// The sun settings in the project panel.
+pub fn sun_panel(ui: &mut egui::Ui, s: &mut SunInputs) {
+    ui.checkbox(&mut s.enabled, "Calculate sunlight");
+    if !s.enabled {
+        return;
+    }
+    egui::Grid::new("sun_settings").num_columns(2).show(ui, |ui| {
+        ui.label("Place");
+        egui::ComboBox::from_id_salt("sun_place")
+            .selected_text(if s.place.is_empty() { "Custom" } else { s.place.as_str() })
+            .height(320.0)
+            .show_ui(ui, |ui| {
+                for p in PLACES {
+                    if ui.selectable_label(s.place == p.name, p.name).clicked() {
+                        s.place = p.name.into();
+                        s.latitude = p.latitude;
+                        s.longitude = p.longitude;
+                        s.utc_offset = p.utc_offset;
+                    }
+                }
+            });
+        ui.end_row();
+        let coord = |ui: &mut egui::Ui, label: &str, v: &mut f64, max: f64| {
+            ui.label(label);
+            ui.add(egui::DragValue::new(v).range(-max..=max).speed(0.05).max_decimals(2).suffix("°"));
+            ui.end_row();
+        };
+        let (mut lat, mut lon) = (s.latitude, s.longitude);
+        coord(ui, "Latitude (+N)", &mut lat, 89.9);
+        coord(ui, "Longitude (+E)", &mut lon, 180.0);
+        if lat != s.latitude || lon != s.longitude {
+            s.latitude = lat;
+            s.longitude = lon;
+            s.place.clear();
+        }
+        ui.label("Time zone");
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut s.utc_offset).range(-12.0..=14.0).speed(0.05).fixed_decimals(1).prefix("UTC "));
+            ui.label(RichText::new("+1 h in daylight saving").weak().small());
+        });
+        ui.end_row();
+        ui.label("Date");
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut s.day).range(1..=days_in_month(s.year, s.month)));
+            egui::ComboBox::from_id_salt("sun_month").width(60.0).selected_text(MONTHS[(s.month.clamp(1, 12) - 1) as usize]).show_ui(ui, |ui| {
+                for (k, m) in MONTHS.iter().enumerate() {
+                    ui.selectable_value(&mut s.month, k as u32 + 1, *m);
+                }
+            });
+            ui.add(egui::DragValue::new(&mut s.year).range(1900..=2100));
+        });
+        s.day = s.day.min(days_in_month(s.year, s.month));
+        ui.end_row();
+        ui.label("");
+        ui.horizontal(|ui| {
+            let north = s.latitude >= 0.0;
+            for (name, m, d) in [("Mar eq.", 3, 20), (if north { "Summer" } else { "Winter" }, 6, 21), ("Sep eq.", 9, 22), (if north { "Winter" } else { "Summer" }, 12, 21)] {
+                if ui.small_button(name).on_hover_text(format!("{d} {}", MONTHS[m as usize - 1])).clicked() {
+                    s.month = m;
+                    s.day = d;
+                }
+            }
+        });
+        ui.end_row();
+        ui.label("Time");
+        ui.horizontal(|ui| {
+            let mut minutes = (s.hour * 60.0).round();
+            let r = ui.add(egui::Slider::new(&mut minutes, 0.0..=1435.0).step_by(5.0).show_value(false));
+            if r.changed() {
+                s.hour = minutes / 60.0;
+            }
+            ui.label(RichText::new(clock(s.hour)).monospace());
+        });
+        ui.end_row();
+        ui.label("North");
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut s.north_deg).range(-360.0..=360.0).speed(0.5).suffix("°").max_decimals(1));
+            ui.label(RichText::new("clockwise from plan up").weak().small());
+        });
+        ui.end_row();
+        ui.label("Sky");
+        egui::ComboBox::from_id_salt("sun_sky").selected_text(s.sky.name()).show_ui(ui, |ui| {
+            for k in SunSky::ALL {
+                ui.selectable_value(&mut s.sky, k, k.name());
+            }
+        });
+        ui.end_row();
+    });
+    let p = s.position();
+    let mut line = if p.altitude_deg > 0.0 {
+        format!("Sun {:.1}° high, bearing {:.0}° from north", p.altitude_deg, p.azimuth_deg)
+    } else {
+        "The sun is below the horizon".to_string()
+    };
+    match s.sunrise_sunset() {
+        Some((rise, set)) => line += &format!(" · sunrise {} · sunset {}", clock(rise), clock(set)),
+        None if p.altitude_deg > 0.0 => line += " · no sunset today",
+        None => line += " · no sunrise today",
+    }
+    ui.label(RichText::new(line).small());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_and_zone_text() {
+        assert_eq!(clock(13.5), "13:30");
+        assert_eq!(clock(23.999), "0:00");
+        assert_eq!(zone(10.0), "UTC+10");
+        assert_eq!(zone(-3.5), "UTC−3:30");
+    }
+
+    #[test]
+    fn moment_at_night_has_no_light() {
+        let s = SunInputs { hour: 0.0, ..Default::default() };
+        let m = s.moment(0.2);
+        assert!(m.sun.is_none());
+        assert_eq!((m.direct_normal, m.diffuse_horizontal), (0.0, 0.0));
+    }
+
+    #[test]
+    fn winter_noon_in_sydney_is_low_in_the_north() {
+        let s = SunInputs::default();
+        let p = s.position();
+        // 90 − 33.87 − 23.44 ≈ 32.7° at solar noon, which is near 12:00 in Sydney.
+        assert!((p.altitude_deg - 32.7).abs() < 0.3, "{p:?}");
+        assert!(p.azimuth_deg < 5.0 || p.azimuth_deg > 355.0, "{p:?}");
+        let m = s.moment(0.2);
+        let d = m.sun.unwrap();
+        assert!(d.y > 0.8 && d.z > 0.5, "{d:?}");
+        assert!(m.direct_normal > 50_000.0);
+    }
+
+    #[test]
+    fn day_limits_follow_the_month() {
+        assert_eq!(days_in_month(2028, 2), 29);
+        assert_eq!(days_in_month(2026, 2), 28);
+        assert_eq!(days_in_month(2026, 4), 30);
+    }
+}

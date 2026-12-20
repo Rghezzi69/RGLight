@@ -57,6 +57,8 @@ pub struct Room {
     /// Windows and rooflights.
     pub openings: Vec<crate::openings::OpeningItem>,
     pub daylight: crate::openings::DaylightInputs,
+    /// Place, date and time for sunlight.
+    pub sun: crate::sunlight::SunInputs,
     /// CAD floor plan shown behind the plan view.
     pub underlay: Option<crate::underlay::Underlay>,
 }
@@ -89,8 +91,31 @@ impl Default for Room {
             areas: Vec::new(),
             openings: Vec::new(),
             daylight: crate::openings::DaylightInputs::default(),
+            sun: crate::sunlight::SunInputs::default(),
             underlay: None,
         }
+    }
+}
+
+/// What the plan and 3D views colour the surfaces by.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Layer {
+    /// Maintained illuminance from the luminaires (lx).
+    #[default]
+    Electric,
+    /// Daylight factor (%).
+    DaylightFactor,
+    /// Sun, sky and reflected daylight at the chosen moment (lx).
+    Sunlight,
+}
+
+impl Layer {
+    pub fn unit(self) -> &'static str {
+        if self == Layer::DaylightFactor { "%" } else { "lx" }
+    }
+
+    pub fn decimals(self) -> usize {
+        if self == Layer::DaylightFactor { 1 } else { 0 }
     }
 }
 
@@ -159,14 +184,18 @@ pub struct RGLightApp {
     pub solution: Option<Arc<RadiositySolution>>,
     /// Daylight factor, when the room has windows or rooflights.
     pub daylight: Option<crate::openings::DaylightResults>,
-    /// Plan and 3D show the daylight factor instead of electric light.
-    pub show_daylight: bool,
+    /// Sunlight at the chosen moment, when it is switched on and the room has openings.
+    pub sun: Option<crate::sunlight::SunResults>,
+    /// What the plan and 3D views show.
+    pub layer: Layer,
     /// Window or rooflight whose editor should open.
     pub open_opening: Option<usize>,
     /// Patches and form factors of the last scene, reused while only luminaires change.
     prepared: Option<(Scene, Arc<Prepared>)>,
     /// Inputs of the last daylight calculation.
     daylight_key: Option<(Scene, calc::daylight::DaylightSettings, [f64; 3])>,
+    /// Inputs of the last sunlight calculation.
+    sun_key: Option<(Scene, calc::daylight::Moment, [f64; 3])>,
     pub view3d: View3d,
     pub tab: Tab,
     pub calc_ms: f64,
@@ -255,10 +284,12 @@ impl RGLightApp {
             surfaces: None,
             solution: None,
             daylight: None,
-            show_daylight: false,
+            sun: None,
+            layer: Layer::Electric,
             open_opening: None,
             prepared: None,
             daylight_key: None,
+            sun_key: None,
             view3d: View3d::default(),
             tab: Tab::Plan,
             calc_ms: 0.0,
@@ -309,7 +340,7 @@ impl RGLightApp {
         self.open_furniture = None;
         self.open_area = None;
         self.open_opening = None;
-        self.show_daylight = false;
+        self.layer = Layer::Electric;
         // An empty new project has nothing to save.
         self.history.reset(self.snapshot(), true);
         self.log.push((true, "New project".into()));
@@ -702,6 +733,24 @@ impl RGLightApp {
                 self.daylight_key = Some(key);
             }
         }
+        // Sunlight at one moment: also independent of the luminaires.
+        let moment = room.sun.moment(room.daylight.ground_reflectance);
+        match &prepared {
+            Some(prepared) if room.sun.enabled && !room.openings.is_empty() => {
+                let key = (scene.clone(), moment, [room.workplane, margin, spacing]);
+                if self.sun.is_none() || self.sun_key.as_ref() != Some(&key) {
+                    let sol = Arc::new(calc::daylight::solve_moment(&scene, prepared, moment, 1e-4));
+                    let grid = calc::daylight::compute_moment_grid(&self.grid, &sol);
+                    let sun_grid = calc::daylight::compute_sun_grid(&self.grid, &sol);
+                    self.sun = Some(crate::sunlight::SunResults::new(sol, grid, &sun_grid, room.sun.position()));
+                    self.sun_key = Some(key);
+                }
+            }
+            _ => {
+                self.sun = None;
+                self.sun_key = None;
+            }
+        }
         if let (false, Some(prepared)) = (self.luminaires.is_empty(), &prepared) {
             let sol = Arc::new(radiosity::solve_prepared(prepared, &self.luminaires, 1e-4));
             let direct = compute_grid_direct(&self.luminaires, &self.grid, mf, &sol);
@@ -751,6 +800,22 @@ impl RGLightApp {
         let sol = &self.daylight.as_ref()?.solution;
         let reflected = if self.room.interreflections { sol.radiosity.indirect_at(point, normal) } else { 0.0 };
         Some((sol.direct_at(point, normal), reflected))
+    }
+
+    /// Sunlight at a point (lx): (direct sun, sky and ground, reflected).
+    pub fn sunlight_at(&self, point: DVec3, normal: DVec3) -> Option<(f64, f64, f64)> {
+        let sol = &self.sun.as_ref()?.solution;
+        let reflected = if self.room.interreflections { sol.radiosity.indirect_at(point, normal) } else { 0.0 };
+        Some((sol.sun_at(point, normal), sol.sky_at(point, normal), reflected))
+    }
+
+    /// The layer the views show: electric light when the chosen one has no results.
+    pub fn shown_layer(&self) -> Layer {
+        match self.layer {
+            Layer::DaylightFactor if self.daylight.is_some() => Layer::DaylightFactor,
+            Layer::Sunlight if self.sun.is_some() => Layer::Sunlight,
+            _ => Layer::Electric,
+        }
     }
 
     /// Display name of a room surface.
@@ -1120,6 +1185,29 @@ impl RGLightApp {
             });
         }
 
+        if !self.room.openings.is_empty() {
+            ui.add_space(6.0);
+            ui.strong("Sunlight");
+            crate::sunlight::sun_panel(ui, &mut self.room.sun);
+            if let Some(s) = &self.sun {
+                let st = &s.grid.stats;
+                egui::Grid::new("sun_results").num_columns(2).striped(true).show(ui, |ui| {
+                    for (k, v) in [
+                        ("Average on the workplane", format!("{:.0} lx", st.avg)),
+                        ("Maximum", format!("{:.0} lx", st.max)),
+                        ("Workplane in direct sun", format!("{:.0} %", s.sunlit * 100.0)),
+                    ] {
+                        ui.label(k);
+                        ui.label(RichText::new(v).monospace());
+                        ui.end_row();
+                    }
+                });
+                if self.room.sun.enabled && self.layer != Layer::Sunlight && ui.small_button("Show sunlight").clicked() {
+                    self.layer = Layer::Sunlight;
+                }
+            }
+        }
+
         ui.separator();
         ui.heading("Task areas and grids");
         crate::areas::areas_panel(ui, &mut self.room.areas, &mut self.open_area, &self.room.furniture, centre, self.room.workplane);
@@ -1256,11 +1344,16 @@ impl eframe::App for RGLightApp {
                 ui.selectable_value(&mut self.tab, Tab::Plan, "Plan");
                 ui.selectable_value(&mut self.tab, Tab::View3d, "3D");
                 ui.selectable_value(&mut self.tab, Tab::Results, "Results");
-                if self.daylight.is_some() && self.tab != Tab::Results {
+                if (self.daylight.is_some() || self.sun.is_some()) && self.tab != Tab::Results {
                     ui.separator();
                     ui.label("Show");
-                    ui.selectable_value(&mut self.show_daylight, false, "Electric light (lx)");
-                    ui.selectable_value(&mut self.show_daylight, true, "Daylight factor (%)");
+                    ui.selectable_value(&mut self.layer, Layer::Electric, "Electric light");
+                    if self.daylight.is_some() {
+                        ui.selectable_value(&mut self.layer, Layer::DaylightFactor, "Daylight factor");
+                    }
+                    if self.sun.is_some() {
+                        ui.selectable_value(&mut self.layer, Layer::Sunlight, "Sunlight");
+                    }
                 }
             });
             ui.separator();

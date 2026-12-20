@@ -8,7 +8,7 @@
 //! and polar curves stay sharp at any zoom. Text uses the Ubuntu font that egui
 //! already ships (Ubuntu Font Licence, which allows embedding).
 
-use crate::app::{bounds, RGLightApp};
+use crate::app::{bounds, Layer, RGLightApp};
 use crate::areas::{AreaKind, Plane};
 use crate::groups::Arrangement;
 use crate::openings::{en17037, OpeningKind};
@@ -275,12 +275,16 @@ pub fn layout(app: &RGLightApp, project_name: &str, date: &str) -> Report {
     cover(&mut r, app, project_name, date);
     project_data(&mut r, app);
     if app.result.is_some() {
-        plan_page(&mut r, app, false);
+        plan_page(&mut r, app, Layer::Electric);
         results(&mut r, app);
     }
     if app.daylight.is_some() {
-        plan_page(&mut r, app, true);
+        plan_page(&mut r, app, Layer::DaylightFactor);
         daylight_results(&mut r, app);
+    }
+    if app.sun.is_some() {
+        plan_page(&mut r, app, Layer::Sunlight);
+        sun_results(&mut r, app);
     }
     datasheets(&mut r, app);
     notes(&mut r, app);
@@ -370,6 +374,10 @@ fn cover(r: &mut Report, app: &RGLightApp, name: &str, date: &str) {
     }
     if let Some(d) = &app.daylight {
         rows.push(("Daylight factor", format!("average {:.2} %, {:.2} % over half the area", d.grid.stats.avg, d.over_half)));
+    }
+    if let Some(s) = &app.sun {
+        let i = &app.room.sun;
+        rows.push(("Sunlight", format!("{} {}: average {:.0} lx, {:.0} % in direct sun", i.date_text(), crate::sunlight::clock(i.hour), s.grid.stats.avg, s.sunlit * 100.0)));
     }
     r.subheading("Summary");
     r.pairs(&rows);
@@ -504,12 +512,21 @@ fn project_data(r: &mut Report, app: &RGLightApp) {
     }
 }
 
-/// The plan with false colours: maintained illuminance, or with `daylight` the daylight factor.
-fn plan_page(r: &mut Report, app: &RGLightApp, daylight: bool) {
+/// The plan with false colours: maintained illuminance, daylight factor or sunlight.
+fn plan_page(r: &mut Report, app: &RGLightApp, layer: Layer) {
     r.page();
-    r.heading(if daylight { "Plan: daylight factor on the workplane" } else { "Plan: illuminance on the workplane" });
-    let shown = if daylight { app.daylight.as_ref().map(|d| &d.grid) } else { app.result.as_ref() };
-    let (unit, decimals) = if daylight { ("%", 1) } else { ("lx", 0) };
+    let daylight = layer != Layer::Electric;
+    r.heading(match layer {
+        Layer::Electric => "Plan: illuminance on the workplane",
+        Layer::DaylightFactor => "Plan: daylight factor on the workplane",
+        Layer::Sunlight => "Plan: sunlight on the workplane",
+    });
+    let shown = match layer {
+        Layer::Electric => app.result.as_ref(),
+        Layer::DaylightFactor => app.daylight.as_ref().map(|d| &d.grid),
+        Layer::Sunlight => app.sun.as_ref().map(|s| &s.grid),
+    };
+    let (unit, decimals) = (layer.unit(), layer.decimals());
     if app.outline.len() < 3 {
         r.para("No room outline.", 9.0, GREY);
         return;
@@ -692,6 +709,60 @@ fn daylight_results(r: &mut Report, app: &RGLightApp) {
     );
 }
 
+/// Sunlight statistics, below the sunlight plan.
+fn sun_results(r: &mut Report, app: &RGLightApp) {
+    let Some(s) = &app.sun else { return };
+    let i = &app.room.sun;
+    let st = &s.grid.stats;
+    r.table(
+        &[
+            col("Workplane", 135.0, Align::Left),
+            col("Ē lx", 65.0, Align::Right),
+            col("Emin lx", 65.0, Align::Right),
+            col("Emax lx", 65.0, Align::Right),
+            col("Direct sun max lx", 90.0, Align::Right),
+            col("In direct sun", 80.0, Align::Right),
+        ],
+        &[vec![
+            cell(format!("{:.2} m, {:.2} m border", app.room.workplane, app.room.margin)),
+            cell(format!("{:.0}", st.avg)),
+            cell(format!("{:.0}", st.min)),
+            cell(format!("{:.0}", st.max)),
+            cell(format!("{:.0}", s.max_sun)),
+            cell(format!("{:.0} %", s.sunlit * 100.0)),
+        ]],
+    );
+    let p = &s.position;
+    let (dn, dh) = (s.solution.moment.direct_normal, s.solution.moment.diffuse_horizontal);
+    let sun_text = if p.altitude_deg > 0.0 {
+        format!("the sun {:.1}° above the horizon at a bearing of {:.0}° from north", p.altitude_deg, p.azimuth_deg)
+    } else {
+        "the sun below the horizon".to_string()
+    };
+    r.para(
+        &format!(
+            "{}, {} at {} ({}): {sun_text}. {} sky: direct normal {:.0} lx, diffuse horizontal {:.0} lx. North is {:.0}° clockwise \
+             from the top of the plan. Ground reflectance {:.0} %.",
+            i.place_text(),
+            i.date_text(),
+            crate::sunlight::clock(i.hour),
+            crate::sunlight::zone(i.utc_offset),
+            capitalise(i.sky.name()),
+            dn,
+            dh,
+            i.north_deg,
+            app.room.daylight.ground_reflectance * 100.0
+        ),
+        8.5,
+        GREY,
+    );
+}
+
+fn capitalise(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str())
+}
+
 fn results(r: &mut Report, app: &RGLightApp) {
     r.page();
     r.heading("Results");
@@ -865,6 +936,19 @@ fn notes(r: &mut Report, app: &RGLightApp) {
             r.para(s, 9.0, BLACK);
         }
     }
+    if app.sun.is_some() {
+        for s in [
+            "Sunlight is calculated for one moment. The sun's position follows the NOAA solar calculator (accurate to about \
+             0.01°; atmospheric refraction is not added). Outdoor light follows the IES daylight availability model for the \
+             chosen sky, with a uniform sky luminance for clear and partly cloudy skies and the CIE overcast distribution for \
+             an overcast sky. Those model coefficients were entered by hand: check them before relying on absolute values.",
+            "Direct sun reaches a point when the ray towards the sun leaves through an opening without crossing a wall, the \
+             ceiling or furniture. Window reveals, shading devices and outside buildings are not modelled, so real sun \
+             patches can be smaller. The ground outside is lit by the sun and the sky.",
+        ] {
+            r.para(s, 9.0, BLACK);
+        }
+    }
 }
 
 fn watts(app: &RGLightApp) -> Option<f64> {
@@ -934,6 +1018,34 @@ mod tests {
         let pdf = to_pdf(&r, "Test project").unwrap();
         assert!(pdf.starts_with(b"%PDF-"));
         assert!(pdf.len() > 10_000);
+    }
+
+    #[test]
+    fn report_with_sunlight_has_a_sunlight_page() {
+        let mut app = sample_app();
+        // A north window in Sydney at winter noon lets the sun in.
+        app.room.openings.push(crate::openings::OpeningItem::window(2, 2.0));
+        app.room.sun.enabled = true;
+        app.recalculate_now();
+        let s = app.sun.as_ref().expect("sunlight results");
+        assert!(s.sunlit > 0.02 && s.max_sun > 1000.0, "sunlit {} max {}", s.sunlit, s.max_sun);
+        let r = layout(&app, "Test project", "2026-12-20");
+        let all: Vec<String> = r
+            .pages
+            .iter()
+            .flatten()
+            .filter_map(|op| match op {
+                Op::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        for needle in ["Plan: sunlight", "In direct sun", "Sydney", "NOAA solar calculator"] {
+            assert!(all.iter().any(|t| t.contains(needle)), "missing {needle}");
+        }
+        // Midnight: no sun and no sky.
+        app.room.sun.hour = 0.0;
+        app.recalculate_now();
+        assert_eq!(app.sun.as_ref().unwrap().grid.stats.max, 0.0);
     }
 
     #[test]

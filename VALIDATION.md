@@ -41,6 +41,9 @@ illuminance 100 lx).
 | TC9 Window, unglazed | Sky and externally reflected (ground, ρ = 0.2) components through a 2 × 1.2 m window: floor points, and vertical planes facing the window at eye level, where the horizon crosses the window | Closed-form perpendicular and parallel configuration factors (uniform sky); brute-force integration (overcast) | 14 | 0.07 % | 1 % |
 | TC10 Window, glazed | As TC9 with glass τ 0.7, CIE overcast sky, including points seeing the window at grazing angles | Brute-force integration | 5 | 0.33 % | 1 % |
 | TC11 Internally reflected daylight | Daylight entering a window under a uniform sky, Φ = A·E(1 + ρg)/2, against the light falling on the room surfaces, and against the light absorbed plus the light leaving again through the window | Exact flux balance | 2 | 0.19 % | 2 % |
+| TC12 Sun position | Declination at the June solstice, the yearly extremes of the equation of time, and the noon altitude at latitudes 60° N to 34° S | Obliquity of the ecliptic (Meeus); US Naval Observatory equation of time (−14.2 min, +16.4 min); 90° − \|φ − δ\| | 8 | 0.56 % (0.09 min) | 1 % |
+| TC13 Sun through a rooflight | Direct sun through an unglazed 2 × 1 m rooflight, sun 60° high: the sunlit patch on the floor (inside, at its corners, just outside) and the flux reaching the floor | Geometry: the opening shifted by h / tan α, E = Edn·sin α; flux = Edn·sin α·A | 6 | < 0.001 % | 0.2 % |
+| TC14 Sun through a glazed window | Direct sun through a 2 × 1.2 m window, τ 0.7 clear glass, sun 40° high: patch on the floor, a wall it cannot reach, a downward face, and the flux on the floor | Geometry and textbook Fresnel transmittance (n = 1.52); flux = Edn·τ(θ)·cos α·A | 8 | 0.007 % | 0.2 % |
 
 ### Area sources: why it matters
 
@@ -57,8 +60,11 @@ distance, which keeps the error under 1 %.
 - **Outside obstructions** (CIE's façade case with an obstructing building):
   RGLight does not model buildings outside yet. Window reveals (wall
   thickness) are not modelled either.
-- **CIE general skies other than overcast and uniform** (ISO 15469 types 2–15)
-  and **sunlight**.
+- **CIE general skies other than overcast and uniform** (ISO 15469 types 2–15).
+  For sunlight, a clear or partly cloudy sky's diffuse light is taken as
+  uniform, and the outdoor illuminances follow the IES daylight availability
+  model with coefficients entered from memory: the sun's geometry is checked
+  (TC12–TC14), the absolute outdoor levels are not.
 - **Experimental cases** (measured rooms): these need the CIE measurement data.
 - **Specular or partly specular surfaces**: RGLight treats every surface as
   perfectly diffuse (Lambertian), as most lighting software does.

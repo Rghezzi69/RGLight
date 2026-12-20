@@ -366,6 +366,133 @@ pub fn compute_grid(grid: &CalcGrid, solution: &DaylightSolution) -> GridResult 
     crate::grid_values(grid, |p| solution.df_at(p, grid.normal))
 }
 
+/// Daylight at one moment: the sun and the sky outdoors, in lux.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Moment {
+    /// Unit vector towards the sun in room coordinates; None when it is below the horizon.
+    pub sun: Option<DVec3>,
+    /// Direct normal illuminance of the sun (lx).
+    pub direct_normal: f64,
+    /// Diffuse horizontal illuminance of the sky (lx).
+    pub diffuse_horizontal: f64,
+    /// Luminance distribution of the sky's diffuse light.
+    pub sky: Sky,
+    pub ground_reflectance: f64,
+}
+
+impl Moment {
+    /// Sky settings for the diffuse part, as a percentage of the sky's horizontal
+    /// illuminance; the ground outside is lit by the sky and the sun.
+    fn sky_settings(&self) -> DaylightSettings {
+        let sun_on_ground = self.sun.map_or(0.0, |s| self.direct_normal * s.z.max(0.0));
+        let k = if self.diffuse_horizontal > 0.0 { (self.diffuse_horizontal + sun_on_ground) / self.diffuse_horizontal } else { 1.0 };
+        DaylightSettings { sky: self.sky, ground_reflectance: self.ground_reflectance * k }
+    }
+}
+
+impl Daylight {
+    /// Direct sunlight at `point` on a surface facing `normal`, per lux of direct normal
+    /// illuminance: τ(θ)·cos ε when the ray towards the sun leaves through an opening
+    /// without being blocked, 0 otherwise.
+    pub fn sun_at(&self, point: DVec3, normal: DVec3, sun: DVec3, occluders: Option<&Occluders>) -> f64 {
+        let cos_e = normal.normalize_or_zero().dot(sun);
+        if cos_e <= 0.0 || sun.z <= 0.0 {
+            return 0.0;
+        }
+        let through: f64 = self
+            .apertures
+            .iter()
+            .map(|a| {
+                // Cosine of the angle of incidence on the opening (the sun is outside).
+                let c = -sun.dot(a.normal);
+                let d = (point - a.origin).dot(a.normal);
+                if c <= 1e-9 || d <= 1e-9 {
+                    return 0.0;
+                }
+                let hit = point + sun * (d / c);
+                let rel = hit - a.origin;
+                let (s, t) = (rel.dot(a.u) / a.u.length_squared(), rel.dot(a.v) / a.v.length_squared());
+                if !(0.0..=1.0).contains(&s) || !(0.0..=1.0).contains(&t) {
+                    return 0.0;
+                }
+                if let Some(parts) = &a.clip
+                    && !parts.iter().any(|q| geometry::contains(q, hit.truncate()))
+                {
+                    return 0.0;
+                }
+                if occluders.is_some_and(|o| o.blocked(point, hit + a.normal * 1e-6)) {
+                    return 0.0;
+                }
+                if a.glazed { a.transmittance * glazing_angle_factor(c) } else { a.transmittance }
+            })
+            .sum();
+        through * cos_e
+    }
+}
+
+/// Daylight in a room at one moment (lx), with the sun.
+#[derive(Clone, Debug)]
+pub struct MomentSolution {
+    /// Illuminance (lx) on each surface patch, after inter-reflection.
+    pub radiosity: RadiositySolution,
+    /// The openings as sources of the sky's diffuse light (in % of its horizontal illuminance).
+    pub daylight: Daylight,
+    pub moment: Moment,
+}
+
+impl MomentSolution {
+    /// Direct sunlight at a point (lx).
+    pub fn sun_at(&self, point: DVec3, normal: DVec3) -> f64 {
+        match self.moment.sun {
+            Some(s) if self.moment.direct_normal > 0.0 => {
+                self.moment.direct_normal * self.daylight.sun_at(point, normal, s, self.radiosity.occluders())
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Light from the sky and the ground outside arriving directly (lx).
+    pub fn sky_at(&self, point: DVec3, normal: DVec3) -> f64 {
+        self.moment.diffuse_horizontal / OUTDOOR * self.daylight.direct_at(point, normal, self.radiosity.occluders())
+    }
+
+    /// Sun, sky, ground and inter-reflected light at a point (lx).
+    pub fn lux_at(&self, point: DVec3, normal: DVec3) -> f64 {
+        self.sun_at(point, normal) + self.sky_at(point, normal) + self.radiosity.indirect_at(point, normal)
+    }
+}
+
+/// Solve the daylight at one moment in a prepared scene.
+pub fn solve_moment(scene: &Scene, prepared: &Prepared, moment: Moment, tolerance: f64) -> MomentSolution {
+    let daylight = Daylight::new(scene, moment.sky_settings());
+    let occ = prepared.occluders();
+    let scale = moment.diffuse_horizontal / OUTDOOR;
+    let sun = moment.sun.filter(|_| moment.direct_normal > 0.0);
+    let direct: Vec<f64> = prepared
+        .patches
+        .par_iter()
+        .map(|p| match p.surface {
+            Surface::Opening(_) => 0.0,
+            _ => {
+                let q = p.centre + p.normal * 1e-6;
+                let sky = if scale > 0.0 { scale * daylight.direct_at(q, p.normal, occ) } else { 0.0 };
+                sky + sun.map_or(0.0, |s| moment.direct_normal * daylight.sun_at(q, p.normal, s, occ))
+            }
+        })
+        .collect();
+    MomentSolution { radiosity: prepared.solve(direct, tolerance), daylight, moment }
+}
+
+/// Illuminance (lx) at one moment on every point of a grid.
+pub fn compute_moment_grid(grid: &CalcGrid, solution: &MomentSolution) -> GridResult {
+    crate::grid_values(grid, |p| solution.lux_at(p, grid.normal))
+}
+
+/// Direct sunlight (lx) on every point of a grid: 0 where the point is in shade.
+pub fn compute_sun_grid(grid: &CalcGrid, solution: &MomentSolution) -> GridResult {
+    crate::grid_values(grid, |p| solution.sun_at(p, grid.normal))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

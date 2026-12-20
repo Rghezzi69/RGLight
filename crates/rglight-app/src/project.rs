@@ -18,7 +18,8 @@ const OLD_FORMAT_TAG: &str = "lightplan-project";
 /// 3: individually placed luminaires carry their own turn ([x, y, turn]).
 /// 4: windows, rooflights and daylight settings.
 /// 5: a DXF floor plan behind the room.
-const VERSION: u32 = 5;
+/// 6: place, date and time for sunlight.
+const VERSION: u32 = 6;
 
 #[derive(Serialize, Deserialize)]
 pub struct ProjectFile {

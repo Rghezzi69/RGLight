@@ -1,7 +1,7 @@
 //! Plan view: room outline, false-colour illuminance grid, furniture (drag to
 //! move) and luminaire markers.
 
-use crate::app::{bounds, DragTarget, RGLightApp, PlanTool};
+use crate::app::{bounds, DragTarget, Layer, RGLightApp, PlanTool};
 use crate::areas::{AreaKind, CalcArea, Plane};
 use crate::groups::{Arrangement, LuminaireGroup};
 use crate::openings::{OpeningItem, OpeningKind};
@@ -127,14 +127,14 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
         return;
     }
 
-    // Electric light (lx) or daylight factor (%).
-    let daylight_layer = app.show_daylight && app.daylight.is_some();
-    let (shown, unit) = if daylight_layer {
-        (app.daylight.as_ref().map(|d| &d.grid), "%")
-    } else {
-        (app.result.as_ref(), "lx")
+    // Electric light (lx), daylight factor (%) or sunlight (lx).
+    let layer = app.shown_layer();
+    let shown = match layer {
+        Layer::Electric => app.result.as_ref(),
+        Layer::DaylightFactor => app.daylight.as_ref().map(|d| &d.grid),
+        Layer::Sunlight => app.sun.as_ref().map(|s| &s.grid),
     };
-    let decimals = if daylight_layer { 1 } else { 0 };
+    let (unit, decimals) = (layer.unit(), layer.decimals());
     let max_lux = shown.map_or(0.0, |r| r.stats.max).max(1e-9);
     let has_shown = shown.is_some();
     if let Some(res) = shown {
@@ -592,6 +592,7 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
             let inside = app.room.furniture.iter().position(|f| f.to_calc().contains(p));
             let reading = app.illuminance_at(p, DVec3::Z);
             let df = app.daylight_at(p, DVec3::Z);
+            let sunlight = app.sunlight_at(p, DVec3::Z);
             resp.clone().on_hover_ui_at_pointer(|ui| {
                 if let Some(k) = hovered_opening {
                     let o = &app.room.openings[k];
@@ -638,6 +639,12 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
                     && let Some((d, r)) = df
                 {
                     ui.label(format!("daylight factor {:.2} %", d + r));
+                }
+                if inside.is_none()
+                    && let Some((s, d, r)) = sunlight
+                {
+                    let shade = if s > 0.0 { format!("{s:.0} lx direct sun") } else { "in shade".into() };
+                    ui.label(format!("sunlight {:.0} lx ({shade})", s + d + r));
                 }
                 if hovered_item.is_some() {
                     ui.label(egui::RichText::new("drag to move · click to edit").weak().small());
@@ -769,6 +776,17 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
         FontId::proportional(13.0),
         text,
     );
+
+    // North arrow, when sunlight is calculated: plan up is turned by the north angle.
+    if app.room.sun.enabled && !app.room.openings.is_empty() {
+        let c = Pos2::new(full.right() - legend_w - 30.0, full.top() + 34.0);
+        let a = (app.room.sun.north_deg as f32).to_radians();
+        let dir = Vec2::new(a.sin(), -a.cos());
+        let side = Vec2::new(-dir.y, dir.x);
+        painter.circle_stroke(c, 16.0, Stroke::new(1.0, text));
+        painter.add(Shape::convex_polygon(vec![c + dir * 14.0, c - dir * 8.0 + side * 6.0, c - dir * 4.0, c - dir * 8.0 - side * 6.0], text, Stroke::NONE));
+        painter.text(c + dir * 26.0, Align2::CENTER_CENTER, "N", FontId::proportional(12.0), text);
+    }
 
     if has_shown {
         let bar = Rect::from_min_size(Pos2::new(full.right() - legend_w + 8.0, area.top()), Vec2::new(16.0, area.height()));

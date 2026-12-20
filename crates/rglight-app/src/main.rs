@@ -16,6 +16,7 @@ mod selection;
 mod snap;
 mod underlay;
 mod standards;
+mod sunlight;
 mod view3d;
 
 fn main() -> eframe::Result<()> {
