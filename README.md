@@ -26,6 +26,16 @@ Free, open-source lighting design software for **Windows 11, macOS and Linux**, 
 
 See [ROADMAP.md](ROADMAP.md) for what comes next (CAD import, sunlight, sloped ceilings).
 
+## Download
+
+Ready-made versions are on the [Releases page](https://github.com/Rghezzi69/RGLight/releases/latest):
+
+- **Windows 10 and 11:** the `setup.exe` installer (no administrator rights needed), or the `.zip` to run without installing.
+- **macOS 11 or later (Apple Silicon):** the `.dmg`.
+- **Linux:** the `.deb` for Debian, Ubuntu and similar, or the `.tar.gz`.
+
+RGLight is not code-signed. Windows may show a SmartScreen warning the first time (More info → Run anyway), and on macOS open it with right-click → Open. See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
+
 ## Build and run
 
 Install Rust from <https://rustup.rs>, then:
@@ -44,7 +54,7 @@ Linux needs the usual desktop development packages, e.g. on Debian/Ubuntu:
 ```
 crates/photometry     IES + EULUMDAT parsers, candela interpolation (no GUI deps)
 crates/calc           lighting calculations (glam + rayon)
-crates/rglight-app  desktop app (egui/eframe on wgpu: DirectX 12 / Metal / Vulkan)
+crates/rglight-app   desktop app (egui/eframe on wgpu: DirectX 12 / Metal / Vulkan)
 ```
 
 The calculation engine has no GUI dependencies, so it can be validated on

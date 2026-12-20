@@ -1,0 +1,9 @@
+<!-- RGLight application icon: a pendant luminaire lighting the floor. Same family style as RGView and RGDraw. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <rect x="12" y="12" width="232" height="232" rx="46" fill="#F4F1EA" stroke="#2B3A4F" stroke-width="12"/>
+  <path d="M84 104 L172 104 L212 196 L44 196 Z" fill="#F5B83A"/>
+  <path d="M106 104 L150 104 L168 196 L88 196 Z" fill="#FAD679"/>
+  <line x1="128" y1="18" x2="128" y2="54" stroke="#1F2933" stroke-width="10"/>
+  <path d="M80 96 L100 56 H156 L176 96 Z" fill="#1F2933" stroke="#1F2933" stroke-width="12" stroke-linejoin="round"/>
+  <line x1="40" y1="206" x2="216" y2="206" stroke="#1F2933" stroke-width="14" stroke-linecap="round"/>
+</svg>

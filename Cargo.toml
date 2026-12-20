@@ -21,3 +21,8 @@ opt-level = 2
 opt-level = 3
 [profile.dev.package.photometry]
 opt-level = 3
+
+# Release downloads: full link-time optimisation (slower to build, smaller and faster program).
+[profile.dist]
+inherits = "release"
+lto = "fat"

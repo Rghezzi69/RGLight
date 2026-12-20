@@ -1,0 +1,22 @@
+# Changelog
+
+Notable changes to RGLight, newest first. Dates are when the version was released.
+
+## [0.1.0] - 2026-12-20
+
+The first release.
+
+- Imports any IES LM-63 (1986–2019) or EULUMDAT luminaire file, with polar curves and data.
+- Rectangular, L-shaped and custom rooms with furniture; surface reflectances.
+- Luminaire groups: arrays and individually placed luminaires, with snapping, alignment
+  guides, multi-selection, rotation and arrange tools.
+- Direct and reflected light (radiosity), with large luminaires handled accurately up close.
+- Results: workplane, walls and ceiling, cylindrical illuminance, UGR glare, task areas
+  with surroundings, extra calculation grids, and the EN 12464-1 check.
+- Windows and rooflights: daylight factor under the CIE overcast or uniform sky, and the
+  EN 17037 daylight check.
+- 2D plan and 3D views in false colour, with hover read-outs and image export.
+- PDF reports; undo/redo; projects saved as `.rglight` files.
+- Accuracy checked against analytical test cases modelled on CIE 171:2006 (VALIDATION.md).
+- Windows x64 installer and ZIP; macOS (Apple Silicon) DMG; Linux x64 .deb and tar.gz.
+  The macOS and Linux versions are built automatically but not yet tested by hand.

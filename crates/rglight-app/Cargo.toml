@@ -4,6 +4,7 @@ description = "RGLight: free, cross-platform lighting design"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "rglight"
@@ -22,3 +23,43 @@ krilla = "0.8"
 epaint_default_fonts = "0.38"
 ttf-parser = "0.25"
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+
+[build-dependencies]
+# The icon and version information inside rglight.exe; used only when building for Windows.
+winresource = { version = "0.1", default-features = false }
+
+# Installers and packages (cargo-packager, used by .github/workflows/release.yml).
+[package.metadata.packager]
+product-name = "RGLight"
+identifier = "io.github.rghezzi69.rglight"
+description = "RGLight lighting design"
+homepage = "https://github.com/Rghezzi69/RGLight"
+publisher = "RGLight"
+copyright = "Copyright © 2026 the RGLight authors. Licensed under MIT OR Apache-2.0."
+license-file = "../../LICENSE-MIT"
+category = "GraphicsAndDesign"
+out-dir = "../../target/packages"
+# The Mac .icns takes only these sizes (1024 px only as 512 px "@2x"). Windows uses rglight.ico.
+icons = [
+    "../../assets/icon/png/rglight-16.png",
+    "../../assets/icon/png/rglight-32.png",
+    "../../assets/icon/png/rglight-64.png",
+    "../../assets/icon/png/rglight-128.png",
+    "../../assets/icon/png/rglight-256.png",
+    "../../assets/icon/png/rglight-512.png",
+    "../../assets/icon/png/rglight-512@2x.png",
+]
+binaries = [{ path = "rglight", main = true }]
+file-associations = [
+    { extensions = ["rglight"], name = "RGLight project", description = "RGLight project", mime-type = "application/x-rglight" },
+]
+
+[package.metadata.packager.nsis]
+installer-mode = "currentUser"
+installer-icon = "../../assets/icon/rglight.ico"
+
+[package.metadata.packager.deb]
+depends = ["libgtk-3-0", "libxkbcommon0"]
+
+[package.metadata.packager.macos]
+minimum-system-version = "11.0"

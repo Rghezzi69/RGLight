@@ -24,7 +24,8 @@ fn main() -> eframe::Result<()> {
             .with_title("RGLight")
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([800.0, 500.0])
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            .with_icon(app_icon()),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: wgpu_options(),
         ..Default::default()
@@ -34,6 +35,18 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |_cc| Ok(Box::new(app::RGLightApp::with_files(files)))),
     )
+}
+
+/// The window and taskbar icon (the same drawing as the installers use).
+fn app_icon() -> eframe::egui::IconData {
+    let decoder = png::Decoder::new(std::io::Cursor::new(
+        include_bytes!("../../../assets/icon/png/rglight-256.png").as_slice(),
+    ));
+    let mut reader = decoder.read_info().expect("bundled icon is a valid PNG");
+    let mut rgba = vec![0; reader.output_buffer_size().expect("icon size")];
+    let info = reader.next_frame(&mut rgba).expect("bundled icon decodes");
+    rgba.truncate(info.buffer_size());
+    eframe::egui::IconData { rgba, width: info.width, height: info.height }
 }
 
 /// Use each platform's native graphics API: DirectX 12 on Windows, Metal on

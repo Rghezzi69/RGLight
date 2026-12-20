@@ -4,6 +4,7 @@ description = "Tolerant parsers for IES LM-63 and EULUMDAT photometric files, wi
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 thiserror = "2"
