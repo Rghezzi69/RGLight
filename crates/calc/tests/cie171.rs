@@ -399,6 +399,7 @@ fn roof_scene(transmittance: f64, glazed: bool) -> Scene {
         transmittance,
         glazed,
         depth: 0.0,
+        internal: false,
     });
     s
 }
@@ -411,6 +412,7 @@ fn facade_scene(transmittance: f64, glazed: bool) -> Scene {
         transmittance,
         glazed,
         depth: 0.0,
+        internal: false,
     });
     s
 }
@@ -821,6 +823,7 @@ fn tc16_sloped_ceilings() {
         transmittance: 1.0,
         glazed: false,
         depth: 0.0,
+        internal: false,
     });
     let z = |y: f64| 2.5 + 0.375 * y;
     let (o, u, v) = (DVec3::new(2.0, 1.5, z(1.5)), DVec3::X * 2.0, DVec3::new(0.0, 1.0, 0.375));
@@ -1015,4 +1018,77 @@ fn tc18_hours_of_sun() {
     t.add("east window behind a block 6 m away, 8 m high", 6.0 - lost, hours_at_window(90.0, Some(Block { x: (-100.0, 100.0), y: (-30.0, -6.0), h: 8.0 })));
     let worst = t.finish();
     assert!(worst < 5e-3, "worst error {:.3} %", worst * 100.0);
+}
+
+// ------------------------------------------------- 19. light between rooms
+
+/// Two rooms joined by an opening. Flux balance: two closed 4 × 4 × 3 m rooms joined by a
+/// 1 × 2.1 m doorway, one isotropic source in room A: every lumen it gives is absorbed by
+/// the surfaces of the two rooms, so Σ (1 − ρ)·E·A = Φ = 4π·I. One room in two halves: an
+/// 8 × 4 × 3 m room against two 4 × 4 × 3 m rooms joined by their whole shared wall, open;
+/// the floor of each half must get the same light (average of a 0.5 m grid of points,
+/// against the long room cut into 7200 patches). Direct light through the opening is
+/// exact; reflected light is passed on as diffuse, which keeps its amount but not its
+/// direction, so with a whole wall open (the hardest case) the far half is a few per cent low.
+#[test]
+fn tc19_light_between_rooms() {
+    use calc::floor::{self, FloorRoom, Link};
+    let cd = 1000.0;
+    let phi = 4.0 * PI * cd;
+    let door = |wall, start: f64, end: f64, top| Opening {
+        placement: Placement::Wall { wall, start, end, bottom: 0.0, top },
+        transmittance: 1.0,
+        glazed: false,
+        depth: 0.0,
+        internal: true,
+    };
+    let mut t = Table::new("TC19 light between rooms");
+    for rho in [0.2, 0.5, 0.8] {
+        let refl = Reflectances { ceiling: rho, walls: rho, floor: rho };
+        let mut a = Scene::rectangle(4.0, 4.0, 3.0, refl);
+        a.openings.push(door(1, 1.5, 2.5, 2.1));
+        let mut b = Scene::rectangle(4.0, 4.0, 3.0, refl);
+        b.openings.push(door(3, 1.5, 2.5, 2.1));
+        let (pa, pb) = (radiosity::prepare(&a), radiosity::prepare(&b));
+        let lum = [LuminaireInstance::new(isotropic(cd), DVec3::new(1.0, 1.0, 2.0))];
+        let none: [LuminaireInstance; 0] = [];
+        let rooms = [FloorRoom { prepared: &pa, luminaires: &lum, origin: DVec2::ZERO }, FloorRoom { prepared: &pb, luminaires: &none, origin: DVec2::new(4.0, 0.0) }];
+        let sol = floor::solve(&rooms, &[Link { a: (0, 0), b: (1, 0), transmittance: 1.0 }], 1e-9);
+        let mut absorbed = 0.0;
+        for s in &sol.rooms {
+            for (k, p) in s.patches.iter().enumerate().filter(|(_, p)| !matches!(p.surface, Surface::Opening(_))) {
+                absorbed += (1.0 - p.reflectance) * s.illuminance(k) * p.area;
+            }
+        }
+        t.add(format!("flux absorbed in both rooms, ρ = {rho}"), phi, absorbed);
+        assert!(sol.rooms[1].average_illuminance(|s| s == Surface::Floor) > 1.0, "room B is lit through the door");
+    }
+    for rho in [0.0, 0.5, 0.8] {
+        let refl = Reflectances { ceiling: rho, walls: rho, floor: rho };
+        let lum = [LuminaireInstance::new(isotropic(cd), DVec3::new(2.0, 2.0, 2.5))];
+        let mut ws = Scene::rectangle(8.0, 4.0, 3.0, refl);
+        ws.max_patches = 7200;
+        let whole = radiosity::solve(&ws, &lum, 1e-9);
+        // Average over a 0.5 m grid of floor points in each half, as the results grid does.
+        let points = |x0: f64| -> Vec<DVec3> { (0..8).flat_map(|i| (0..8).map(move |j| DVec3::new(x0 + 0.25 + 0.5 * i as f64, 0.25 + 0.5 * j as f64, 0.0))).collect() };
+        let up = DVec3::Z;
+        let half = |left: bool| {
+            let pts = points(if left { 0.0 } else { 4.0 });
+            pts.iter().map(|&p| whole.direct_at(&lum, p, up) + whole.indirect_at(p, up)).sum::<f64>() / pts.len() as f64
+        };
+        let mut a = Scene::rectangle(4.0, 4.0, 3.0, refl);
+        a.openings.push(door(1, 0.0, 4.0, 3.0));
+        let mut b = Scene::rectangle(4.0, 4.0, 3.0, refl);
+        b.openings.push(door(3, 0.0, 4.0, 3.0));
+        let (pa, pb) = (radiosity::prepare(&a), radiosity::prepare(&b));
+        let none: [LuminaireInstance; 0] = [];
+        let rooms = [FloorRoom { prepared: &pa, luminaires: &lum, origin: DVec2::ZERO }, FloorRoom { prepared: &pb, luminaires: &none, origin: DVec2::new(4.0, 0.0) }];
+        let sol = floor::solve(&rooms, &[Link { a: (0, 0), b: (1, 0), transmittance: 1.0 }], 1e-9);
+        let in_a = points(0.0).iter().map(|&p| sol.rooms[0].direct_at(&lum, p, up) + sol.through_at(0, p, up) + sol.rooms[0].indirect_at(p, up)).sum::<f64>() / 64.0;
+        let in_b = points(0.0).iter().map(|&p| sol.rooms[1].direct_at(&none, p, up) + sol.through_at(1, p, up) + sol.rooms[1].indirect_at(p, up)).sum::<f64>() / 64.0;
+        t.add(format!("floor of the half with the source, ρ = {rho}"), half(true), in_a);
+        t.add(format!("floor of the other half, ρ = {rho}"), half(false), in_b);
+    }
+    let worst = t.finish();
+    assert!(worst < 0.05, "worst error {:.2} %", worst * 100.0);
 }

@@ -313,11 +313,13 @@ pub struct Builder {
     reflected: (bool, bool),
     daylight: bool,
     sun: bool,
+    /// Some room is joined to another by a door or internal opening.
+    doors: bool,
 }
 
 impl Builder {
     pub fn new(project_name: &str) -> Self {
-        Self { r: Report::new(project_name), parts: Vec::new(), used: Vec::new(), reflected: (false, false), daylight: false, sun: false }
+        Self { r: Report::new(project_name), parts: Vec::new(), used: Vec::new(), reflected: (false, false), daylight: false, sun: false, doors: false }
     }
 
     /// Add the pages of the room the app is showing; `name` labels them when the
@@ -351,6 +353,7 @@ impl Builder {
         }
         self.daylight |= app.daylight.is_some();
         self.sun |= app.sun.is_some();
+        self.doors |= app.joined_doors > 0;
         self.parts.push(room_part(app, name));
     }
 
@@ -362,7 +365,7 @@ impl Builder {
         self.used.sort_unstable();
         self.used.dedup();
         datasheets(&mut self.r, app, &self.used);
-        notes(&mut self.r, self.reflected, self.daylight, self.sun);
+        notes(&mut self.r, self.reflected, self.daylight, self.sun, self.doors);
         self.r.footers();
         self.r
     }
@@ -897,7 +900,7 @@ fn daylight_results(r: &mut Report, app: &RGLightApp) {
         8.5,
         GREY,
     );
-    let windows = app.room.openings.iter().filter(|o| o.kind == OpeningKind::Window).count();
+    let windows = app.room.openings.iter().filter(|o| o.kind == OpeningKind::Window && o.lets_daylight_in()).count();
     let checks = en17037(inputs, d, windows == 0);
     r.ensure(90.0);
     r.subheading(&format!(
@@ -1206,12 +1209,20 @@ fn polar(r: &mut Report, cx: f32, cy: f32, radius: f32, p: &Photometry) {
 }
 
 /// `reflected`: whether some rooms include reflected light, and whether some do not.
-fn notes(r: &mut Report, reflected: (bool, bool), daylight: bool, sun: bool) {
+fn notes(r: &mut Report, reflected: (bool, bool), daylight: bool, sun: bool, doors: bool) {
     r.ensure(200.0);
     r.heading("Calculation notes");
     if reflected.0 {
         let s = "Illuminance is the sum of direct light from each luminaire (from its photometric file) and light reflected \
                  between the room surfaces, furniture included, found with the radiosity method on diffuse surfaces.";
+        r.para(s, 9.0, BLACK);
+    }
+    if doors {
+        let s = "Rooms joined by a door or internal glazing are calculated together. Direct light from the luminaires of the \
+                 next room reaches a point when its line of sight passes through the opening; light reflected onto the \
+                 opening passes on as diffuse light, keeping its amount but not its direction (checked against one long \
+                 room cut in two: within 5 %, see VALIDATION.md, TC19). Wall and ceiling grids and glare count the next \
+                 room's light as reflected light only. Daylight does not pass between rooms.";
         r.para(s, 9.0, BLACK);
     }
     if reflected.1 {
@@ -1325,6 +1336,52 @@ mod tests {
         crate::areas::add_task_areas_on_desks(&mut app.room.areas, &furniture);
         app.recalculate_now();
         app
+    }
+
+    #[test]
+    fn light_passes_through_a_door_into_the_room_next_door() {
+        // Two 4 × 4 m rooms from one plan, a 0.15 m wall between them; luminaires in room 1 only.
+        let mut app = sample_app();
+        app.room.furniture.clear();
+        app.room.areas.clear();
+        app.room.length = 4.0;
+        app.room.width = 4.0;
+        let (plan, _) = crate::underlay::Underlay::from_drawing("floor.dxf".into(), &cad::Drawing::default());
+        app.room.underlay = Some(plan.clone());
+        app.add_room();
+        app.groups.clear();
+        app.room.length = 4.0;
+        app.room.width = 4.0;
+        app.room.underlay = Some(crate::underlay::Underlay { offset: [-4.15, 0.0], ..plan });
+        app.recalculate_now();
+        assert!(app.result.is_none(), "no luminaires and no door: no light");
+        // A door in room 1's wall towards room 2: room 2 gets light.
+        app.switch_room(0);
+        app.room.openings.push(crate::openings::OpeningItem::door(1, 1.5));
+        app.recalculate_now();
+        assert_eq!((app.joined_doors, app.unmatched_doors.len()), (1, 0));
+        let lit_side = app.result.as_ref().unwrap().stats.avg;
+        app.switch_room(1);
+        app.recalculate_now();
+        assert_eq!(app.joined_doors, 1, "the door is found from room 2 too");
+        let r = app.result.as_ref().expect("room 2 is lit through the door");
+        assert!(r.stats.avg > 1.0 && r.stats.avg < lit_side * 0.5, "room 2 {} vs room 1 {lit_side}", r.stats.avg);
+        // Highest just inside the door, where the luminaires next door shine through.
+        assert!(r.stats.max > 3.0 * r.stats.min, "{:?}", r.stats);
+        // The whole floor in 3D: room 1 around room 2.
+        app.view3d.whole_floor = true;
+        app.recalculate_now();
+        let f = app.floor.as_ref().unwrap();
+        assert_eq!(f.others.len(), 1);
+        assert!((f.others[0].shift - glam::DVec2::new(-4.15, 0.0)).length() < 1e-9);
+        // A door in an outside wall is reported.
+        app.room.openings.push(crate::openings::OpeningItem::door(0, 1.0));
+        app.recalculate_now();
+        assert_eq!(app.unmatched_doors, vec![0]);
+        // Daylight ignores doors: no daylight results.
+        assert!(app.daylight.is_none());
+        let all = texts(&layout(&app, "Floor", "2026-12-20"));
+        assert!(all.iter().any(|t| t.contains("calculated together")), "the report explains light between rooms");
     }
 
     #[test]

@@ -41,6 +41,8 @@ pub struct View3d {
     pub show_underlay: bool,
     /// Buildings outside the room.
     pub show_buildings: bool,
+    /// The other rooms of the floor plan around this one (electric light).
+    pub whole_floor: bool,
     gpu: Option<Gpu>,
     /// Screen area of the 3D image in the last frame (for image export).
     last_rect: Rect,
@@ -61,6 +63,7 @@ impl Default for View3d {
             show_workplane: true,
             show_underlay: true,
             show_buildings: true,
+            whole_floor: false,
             gpu: None,
             last_rect: Rect::NOTHING,
             export_status: Arc::default(),
@@ -350,6 +353,12 @@ fn build_mesh(app: &RGLightApp, sol: &RadiositySolution, view: &View3d, layer: L
     let mf = if layer == Layer::Electric { app.room.maintenance_factor } else { 1.0 };
     let is_opening = |s: Surface| matches!(s, Surface::Opening(_));
     let glass = Rgba::from_rgb(0.55, 0.74, 0.92);
+    let door = Rgba::from_rgb(0.55, 0.38, 0.22);
+    // Openings beyond the room's own lead into the next room (entered there).
+    let is_door = |s: Surface| match s {
+        Surface::Opening(k) => app.room.openings.get(k).is_none_or(|o| !o.lets_daylight_in()),
+        _ => false,
+    };
     let display_reflectance = |s: Surface| app.display_reflectance(s);
 
     // Maintained illuminance per patch, and per shared corner for smooth shading.
@@ -371,6 +380,12 @@ fn build_mesh(app: &RGLightApp, sol: &RadiositySolution, view: &View3d, layer: L
     // small hot spots, such as a wall right beside a luminaire, do not wash out the rest.
     let mut by_lux: Vec<(f64, f64)> =
         sol.patches.iter().zip(&lux).filter(|(p, _)| !is_opening(p.surface)).map(|(p, &e)| (e, p.area)).collect();
+    for o in other_rooms(app, view, layer) {
+        let s = &o.solution;
+        by_lux.extend(
+            s.patches.iter().enumerate().filter(|(_, p)| !is_opening(p.surface)).map(|(k, p)| (s.illuminance(k) * o.maintenance_factor, p.area)),
+        );
+    }
     by_lux.sort_by(|a, b| a.0.total_cmp(&b.0));
     let total_area: f64 = by_lux.iter().map(|x| x.1).sum();
     let mut acc = 0.0;
@@ -418,7 +433,7 @@ fn build_mesh(app: &RGLightApp, sol: &RadiositySolution, view: &View3d, layer: L
             .iter()
             .map(|&c| {
                 if is_opening(p.surface) {
-                    return glass;
+                    return if is_door(p.surface) { door } else { glass };
                 }
                 let (s, n) = corners[&corner_key(p.face, c)];
                 colour(s / n.max(1) as f64, rho)
@@ -427,6 +442,37 @@ fn build_mesh(app: &RGLightApp, sol: &RadiositySolution, view: &View3d, layer: L
         // Every surface is hidden when seen from behind: room surfaces from
         // outside (the cut-away), furniture faces from inside the box.
         mesh.polygon(&pts, &cols, v3(p.normal), true);
+    }
+    // The other rooms of the floor, moved into this room's coordinates.
+    for o in other_rooms(app, view, layer) {
+        let s = &o.solution;
+        let lux: Vec<f64> = (0..s.patches.len()).map(|k| s.illuminance(k) * o.maintenance_factor).collect();
+        let mut corners: HashMap<(usize, i64, i64, i64), (f64, u32)> = HashMap::new();
+        for (p, &e) in s.patches.iter().zip(&lux) {
+            for &c in &p.polygon {
+                let entry = corners.entry(corner_key(p.face, c)).or_insert((0.0, 0));
+                entry.0 += e;
+                entry.1 += 1;
+            }
+        }
+        let shift = o.shift.extend(0.0);
+        for p in &s.patches {
+            let rho = o.display_reflectance(p);
+            let pts: Vec<Vec3> = p.polygon.iter().map(|&c| v3(c + shift)).collect();
+            let cols: Vec<Rgba> = p
+                .polygon
+                .iter()
+                .map(|&c| {
+                    if let Surface::Opening(k) = p.surface {
+                        return if o.doors.get(k).copied().unwrap_or(false) { door } else { glass };
+                    }
+                    let (sum, n) = corners[&corner_key(p.face, c)];
+                    colour(sum / n.max(1) as f64, rho)
+                })
+                .collect();
+            mesh.polygon(&pts, &cols, v3(p.normal), true);
+        }
+        luminaire_boxes(&mut mesh, &o.luminaires, &o.ceiling, shift);
     }
 
     if let Some(r) = workplane {
@@ -494,10 +540,20 @@ fn build_mesh(app: &RGLightApp, sol: &RadiositySolution, view: &View3d, layer: L
             }
         }
     }
-    // Luminaires: small glowing boxes of their luminous size, correctly oriented.
-    let glow = Rgba::from_rgb(1.0, 0.97, 0.85);
     let ceiling = crate::room::ceiling(&app.room, &app.outline);
-    for l in &app.luminaires {
+    luminaire_boxes(&mut mesh, &app.luminaires, &ceiling, DVec3::ZERO);
+    mesh
+}
+
+/// The other rooms of the floor to show: with the whole floor on, for electric light.
+fn other_rooms<'a>(app: &'a RGLightApp, view: &View3d, layer: Layer) -> impl Iterator<Item = &'a crate::floor::OtherRoom> {
+    app.floor.as_ref().filter(|_| view.whole_floor && layer == Layer::Electric).into_iter().flat_map(|f| f.others.iter())
+}
+
+/// Luminaires as small glowing boxes of their luminous size, correctly oriented, moved by `shift`.
+fn luminaire_boxes(mesh: &mut Mesh, luminaires: &[calc::LuminaireInstance], ceiling: &calc::ceiling::Ceiling, shift: DVec3) {
+    let glow = Rgba::from_rgb(1.0, 0.97, 0.85);
+    for l in luminaires {
         let p = &l.photometry;
         let half = DVec3::new(
             p.luminous_length_m.max(0.12),
@@ -513,7 +569,7 @@ fn build_mesh(app: &RGLightApp, sol: &RadiositySolution, view: &View3d, layer: L
         } else {
             l.position
         };
-        let corner = |sx: f64, sy: f64, sz: f64| v3(centre + rot * DVec3::new(sx * half.x, sy * half.y, sz * half.z));
+        let corner = |sx: f64, sy: f64, sz: f64| v3(centre + shift + rot * DVec3::new(sx * half.x, sy * half.y, sz * half.z));
         for (axis, sign) in [(0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0), (2, 1.0), (2, -1.0)] {
             let mut pts = [[0.0f64; 3]; 4];
             for (k, (a, b)) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].into_iter().enumerate() {
@@ -527,10 +583,11 @@ fn build_mesh(app: &RGLightApp, sol: &RadiositySolution, view: &View3d, layer: L
             mesh.quad(quad, [glow; 4], v3(rot * n), false);
         }
     }
-    mesh
 }
 
 pub fn view_3d(ui: &mut egui::Ui, app: &mut RGLightApp, frame: &eframe::Frame) {
+    let has_floor = !app.other_rooms_on_plan().is_empty();
+    let whole_floor = app.view3d.whole_floor;
     ui.horizontal_wrapped(|ui| {
         let v = &mut app.view3d;
         ui.selectable_value(&mut v.shading, Shading::FalseColour, "False colour");
@@ -543,15 +600,20 @@ pub fn view_3d(ui: &mut egui::Ui, app: &mut RGLightApp, frame: &eframe::Frame) {
         if !app.room.obstructions.is_empty() {
             ui.checkbox(&mut v.show_buildings, "Buildings");
         }
+        if has_floor {
+            ui.checkbox(&mut v.whole_floor, "Whole floor")
+                .on_hover_text("Show the other rooms taken from this floor plan, with their electric light");
+        }
         ui.separator();
         if ui.button("Reset view").clicked() {
-            let (shading, show, plan, buildings) = (v.shading, v.show_workplane, v.show_underlay, v.show_buildings);
+            let (shading, show, plan, buildings, floor) = (v.shading, v.show_workplane, v.show_underlay, v.show_buildings, v.whole_floor);
             *v = View3d {
                 gpu: v.gpu.take(),
                 shading,
                 show_workplane: show,
                 show_underlay: plan,
                 show_buildings: buildings,
+                whole_floor: floor,
                 export_status: v.export_status.clone(),
                 exporting: v.exporting.clone(),
                 ..View3d::default()
@@ -590,6 +652,10 @@ pub fn view_3d(ui: &mut egui::Ui, app: &mut RGLightApp, frame: &eframe::Frame) {
             ui.colored_label(colour, msg);
         }
     });
+    // Showing the whole floor needs the other rooms calculated.
+    if app.view3d.whole_floor != whole_floor {
+        app.recalculate_now();
+    }
 
     let Some(rs) = frame.wgpu_render_state() else {
         ui.label("The 3D view needs the wgpu renderer.");
@@ -618,8 +684,12 @@ pub fn view_3d(ui: &mut egui::Ui, app: &mut RGLightApp, frame: &eframe::Frame) {
         }
     };
 
-    // Camera controls.
-    let (min, max) = crate::app::bounds(&app.outline);
+    // Camera controls: framing the room, or the whole floor when it is shown.
+    let (mut min, mut max) = crate::app::bounds(&app.outline);
+    for o in other_rooms(app, &app.view3d, layer) {
+        let (lo, hi) = crate::app::bounds(&o.outline);
+        (min, max) = (min.min(lo + o.shift), max.max(hi + o.shift));
+    }
     let span = max - min;
     let height = crate::room::ceiling(&app.room, &app.outline).range_over(&app.outline).1;
     let extent = span.x.max(span.y).max(height) as f32;
@@ -708,6 +778,16 @@ pub fn view_3d(ui: &mut egui::Ui, app: &mut RGLightApp, frame: &eframe::Frame) {
                     ui.label(format!("sky and ground {direct:.2} + reflected {reflected:.2} %"));
                 }
             });
+        } else if let Some(hit) = hit.as_ref().filter(|h| h.value.is_some()) {
+            let e = hit.value.unwrap_or(0.0);
+            resp.clone().on_hover_ui_at_pointer(|ui| {
+                ui.strong(&hit.what);
+                ui.label(RichText::new(format!("E = {e:.0} lx")).monospace().strong());
+                if let Some(rho) = hit.reflectance {
+                    ui.label(format!("L = {:.1} cd/m² (ρ = {:.0} %)", rho * e / std::f64::consts::PI, rho * 100.0));
+                }
+                ui.label(RichText::new("average over this part of the surface").weak().small());
+            });
         } else if let Some(hit) = hit
             && let Some((direct, reflected)) = app.illuminance_at(hit.point + hit.normal * 1e-6, hit.normal)
         {
@@ -754,6 +834,8 @@ struct Hit {
     reflectance: Option<f64>,
     /// A window or rooflight.
     opening: bool,
+    /// Maintained illuminance, for surfaces of the other rooms of the floor (lx).
+    value: Option<f64>,
 }
 
 /// The workplane grid for the light being shown.
@@ -796,7 +878,40 @@ fn pick(app: &RGLightApp, sol: &RadiositySolution, eye: DVec3, origin: DVec3, di
         if inside {
             let what = app.surface_name(p.surface);
             let opening = matches!(p.surface, Surface::Opening(_));
-            consider(t, Hit { what, point: q, normal: p.normal, reflectance: Some(app.display_reflectance(p.surface)), opening });
+            consider(t, Hit { what, point: q, normal: p.normal, reflectance: Some(app.display_reflectance(p.surface)), opening, value: None });
+        }
+    }
+    // The other rooms of the floor: their patch values.
+    for o in other_rooms(app, &app.view3d, layer) {
+        let shift = o.shift.extend(0.0);
+        let s = &o.solution;
+        for (k, p) in s.patches.iter().enumerate() {
+            let denom = p.normal.dot(dir);
+            if denom.abs() < 1e-12 {
+                continue;
+            }
+            let t = p.normal.dot(p.centre + shift - origin) / denom;
+            let q = origin + dir * t;
+            if t <= 0.0 || p.normal.dot(eye - q) < 0.0 {
+                continue;
+            }
+            let n = p.polygon.len();
+            let inside = (0..n).all(|m| {
+                let (a, b) = (p.polygon[m] + shift, p.polygon[(m + 1) % n] + shift);
+                (b - a).cross(q - a).dot(p.normal) >= -1e-9
+            });
+            if inside {
+                let opening = matches!(p.surface, Surface::Opening(_));
+                let hit = Hit {
+                    what: o.surface_name(p.surface),
+                    point: q,
+                    normal: p.normal,
+                    reflectance: Some(o.display_reflectance(p)),
+                    opening,
+                    value: Some(s.illuminance(k) * o.maintenance_factor),
+                };
+                consider(t, hit);
+            }
         }
     }
     if app.view3d.show_workplane
@@ -811,7 +926,7 @@ fn pick(app: &RGLightApp, sol: &RadiositySolution, eye: DVec3, origin: DVec3, di
                 let (i, j) = ((fu * g.nu as f64) as usize, (fv * g.nv as f64) as usize);
                 if r.at(i, j).is_finite() {
                     let normal = if eye.z >= g.origin.z { DVec3::Z } else { -DVec3::Z };
-                    consider(t, Hit { what: "Workplane".into(), point: q, normal, reflectance: None, opening: false });
+                    consider(t, Hit { what: "Workplane".into(), point: q, normal, reflectance: None, opening: false, value: None });
                 }
             }
         }

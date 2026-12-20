@@ -295,8 +295,8 @@ fn daylight_section(ui: &mut egui::Ui, app: &RGLightApp) {
     let Some(d) = &app.daylight else { return };
     let inputs = &app.room.daylight;
     ui.heading("Daylight");
-    let windows = app.room.openings.iter().filter(|o| o.kind == OpeningKind::Window).count();
-    let roofs = app.room.openings.len() - windows;
+    let windows = app.room.openings.iter().filter(|o| o.kind == OpeningKind::Window && o.lets_daylight_in()).count();
+    let roofs = app.room.openings.iter().filter(|o| o.kind == OpeningKind::Rooflight).count();
     ui.label(
         RichText::new(format!(
             "Daylight factor under the {} (ground reflectance {:.0} %), {windows} window(s), {roofs} rooflight(s). Direct sunlight is not included.",

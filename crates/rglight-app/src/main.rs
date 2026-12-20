@@ -3,6 +3,7 @@
 
 mod app;
 mod areas;
+mod floor;
 mod groups;
 mod history;
 mod obstructions;

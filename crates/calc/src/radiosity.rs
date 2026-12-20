@@ -586,13 +586,28 @@ impl Prepared {
     /// Inter-reflect the given direct illuminance on each patch (Gauss–Seidel;
     /// converges because every reflectance is below 1).
     pub fn solve(&self, direct: Vec<f64>, tolerance: f64) -> RadiositySolution {
+        let emitted = vec![0.0; direct.len()];
+        self.solve_emitting(direct, &emitted, tolerance)
+    }
+
+    /// As [`Prepared::solve`], with light also leaving some patches on its own (lm/m²),
+    /// such as an opening into another room passing on the light that reaches it there.
+    pub fn solve_emitting(&self, direct: Vec<f64>, emitted: &[f64], tolerance: f64) -> RadiositySolution {
         let patches = self.patches.clone();
         let occluders = self.occluders.clone();
         let n = patches.len();
+        let emitted: Vec<f64> = (0..n).map(|k| emitted.get(k).copied().unwrap_or(0.0)).collect();
         let Some(ff) = &self.ff else {
-            return RadiositySolution { patches, direct, exitance: vec![0.0; n], occluders, iterations: 0 };
+            // Nothing reflects: the emitting patches light the others directly, once.
+            let mut direct = direct;
+            if emitted.iter().any(|&e| e > 0.0) {
+                for (i, d) in direct.iter_mut().enumerate() {
+                    *d += self.received(i, &emitted);
+                }
+            }
+            return RadiositySolution { patches, direct, exitance: emitted, occluders, iterations: 0 };
         };
-        let mut m: Vec<f64> = patches.iter().zip(&direct).map(|(p, e)| p.reflectance * e).collect();
+        let mut m: Vec<f64> = patches.iter().zip(&direct).zip(&emitted).map(|((p, e), s)| s + p.reflectance * e).collect();
         let mut iterations = 0;
         for _ in 0..500 {
             iterations += 1;
@@ -600,7 +615,7 @@ impl Prepared {
             for i in 0..n {
                 let row = &ff[i * n..(i + 1) * n];
                 let incoming: f64 = row.iter().zip(&m).map(|(&f, &mj)| f as f64 * mj).sum();
-                let new = patches[i].reflectance * (direct[i] + incoming);
+                let new = emitted[i] + patches[i].reflectance * (direct[i] + incoming);
                 max_change = max_change.max((new - m[i]).abs());
                 m[i] = new;
             }
@@ -610,6 +625,40 @@ impl Prepared {
             }
         }
         RadiositySolution { patches, direct, exitance: m, occluders, iterations }
+    }
+}
+
+impl Prepared {
+    /// Illuminance arriving on patch `i` from patches leaving `exitance` (lm/m²).
+    pub fn received(&self, i: usize, exitance: &[f64]) -> f64 {
+        let n = self.patches.len();
+        match &self.ff {
+            Some(ff) => ff[i * n..(i + 1) * n].iter().zip(exitance).map(|(&f, &m)| f as f64 * m).sum(),
+            None => {
+                // No form factors were kept (nothing reflects): compute this row.
+                let pi = &self.patches[i];
+                let occ = self.occluders();
+                let from = pi.centre + pi.normal * 1e-6;
+                self.patches
+                    .iter()
+                    .zip(exitance)
+                    .filter(|&(pj, &m)| m > 0.0 && pj.face != pi.face)
+                    .map(|(pj, &m)| {
+                        let f = form_factor_point_to_polygon(pi.centre, pi.normal, &pj.polygon);
+                        if f > 0.0 && occ.is_some_and(|o| o.blocked(from, pj.centre + pj.normal * 1e-6)) { 0.0 } else { m * f }
+                    })
+                    .sum()
+            }
+        }
+    }
+
+    /// Total illuminance on patch `i` of a solution of this scene: direct light plus the
+    /// light from every other patch (also for black patches, such as open doorways).
+    pub fn irradiance(&self, solution: &RadiositySolution, i: usize) -> f64 {
+        if self.ff.is_none() {
+            return solution.direct[i];
+        }
+        solution.direct[i] + self.received(i, &solution.exitance)
     }
 }
 
@@ -824,6 +873,7 @@ mod tests {
             transmittance: 1.0,
             glazed: false,
             depth: 0.0,
+            internal: false,
         };
         scene.openings = vec![
             wall(0, 1.0, 3.0, 1.0, 2.2),
@@ -837,6 +887,7 @@ mod tests {
                 transmittance: 1.0,
                 glazed: false,
                 depth: 0.0,
+                internal: false,
             },
         ];
         let patches = scene.patches();

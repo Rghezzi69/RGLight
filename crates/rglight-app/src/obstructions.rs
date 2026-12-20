@@ -78,7 +78,7 @@ pub fn obstructions_panel(ui: &mut egui::Ui, room: &mut crate::app::Room, outlin
         let wall = room
             .openings
             .iter()
-            .find(|o| o.kind == crate::openings::OpeningKind::Window)
+            .find(|o| o.kind == crate::openings::OpeningKind::Window && o.lets_daylight_in())
             .map(|o| o.wall)
             .unwrap_or_else(|| {
                 (0..outline.len())

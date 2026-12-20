@@ -702,9 +702,15 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
             OpeningKind::Window => {
                 let Some((a, b)) = o.wall_segment(&app.outline) else { continue };
                 let (p0, p1) = (to_screen(a.x, a.y), to_screen(b.x, b.y));
-                // A break in the wall with the glass across it, and the jambs.
+                // A break in the wall with the glass across it, and the jambs. A door into
+                // another room is brown (green-grey when glazed), and thinner when open.
+                let (pane, width) = match (o.lets_daylight_in(), o.glazed) {
+                    (true, _) => (glass, 3.5),
+                    (false, true) => (Color32::from_rgb(120, 175, 150), 3.5),
+                    (false, false) => (Color32::from_rgb(175, 120, 65), 2.0),
+                };
                 painter.line_segment([p0, p1], Stroke::new(9.0, ui.visuals().extreme_bg_color));
-                painter.line_segment([p0, p1], Stroke::new(if active { 5.0 } else { 3.5 }, glass));
+                painter.line_segment([p0, p1], Stroke::new(if active { width + 1.5 } else { width }, pane));
                 let along = (p1 - p0).normalized();
                 let across = Vec2::new(-along.y, along.x) * 6.0;
                 for p in [p0, p1] {
@@ -817,7 +823,7 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
     );
 
     // North arrow, when sunlight is calculated: plan up is turned by the north angle.
-    if app.room.sun.enabled && !app.room.openings.is_empty() {
+    if app.room.sun.enabled && app.room.daylight_openings() {
         let c = Pos2::new(full.right() - legend_w - 30.0, full.top() + 34.0);
         let a = (app.room.sun.north_deg as f32).to_radians();
         let dir = Vec2::new(a.sin(), -a.cos());

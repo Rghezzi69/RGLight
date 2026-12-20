@@ -188,6 +188,9 @@ pub struct Opening {
     pub glazed: bool,
     /// Depth of the reveal (wall thickness) or rooflight well, from the inner face outwards (m).
     pub depth: f64,
+    /// An opening into another room (a door or internal glazing): no daylight comes in
+    /// through it; light passes between the rooms instead (see [`crate::floor`]).
+    pub internal: bool,
 }
 
 impl Opening {
@@ -327,7 +330,7 @@ impl Daylight {
         let ceiling = scene.ceiling();
         let pieces = geometry::convex_pieces(&outline);
         let mut apertures = Vec::new();
-        for (source, o) in scene.openings.iter().enumerate() {
+        for (source, o) in scene.openings.iter().enumerate().filter(|(_, o)| !o.internal) {
             let t = o.transmittance.clamp(0.0, 1.0);
             let depth = o.depth.max(0.0);
             if let Some((k, s0, s1, z0, z1)) = scene.window_rect(o) {
@@ -758,6 +761,7 @@ mod tests {
             transmittance: 1.0,
             glazed: false,
             depth: 0.0,
+            internal: false,
         });
         // A long block south of the window; its face towards the room faces north (+y).
         let block = |y0: f64, y1: f64| Obstruction {
@@ -838,6 +842,7 @@ mod tests {
             transmittance: 1.0,
             glazed: false,
             depth: 0.0,
+            internal: false,
         });
         let d = Daylight::new(&scene, DaylightSettings::default());
         // Wall 0 is y = 0 and the window faces +y: a surface facing +y has its back to it.

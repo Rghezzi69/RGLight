@@ -7,6 +7,7 @@
 
 pub mod ceiling;
 pub mod daylight;
+pub mod floor;
 pub mod sun;
 pub mod geometry;
 pub mod metrics;

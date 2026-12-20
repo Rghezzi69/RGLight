@@ -1,4 +1,4 @@
-use crate::groups::{Arrangement, LuminaireGroup, PanelContext};
+use crate::groups::{LuminaireGroup, PanelContext};
 use crate::history::{History, Live, Snapshot};
 use crate::project::{EmbeddedPhotometry, ProjectFile, EXTENSION, OLD_EXTENSION};
 use crate::room::{FurnitureItem, RoomShape, EXAMPLE_OUTLINE};
@@ -72,6 +72,13 @@ pub struct Room {
     pub slope: crate::room::CeilingSlope,
     /// CAD floor plan shown behind the plan view.
     pub underlay: Option<crate::underlay::Underlay>,
+}
+
+impl Room {
+    /// Whether any window or rooflight lets daylight in (doors into other rooms do not).
+    pub fn daylight_openings(&self) -> bool {
+        self.openings.iter().any(crate::openings::OpeningItem::lets_daylight_in)
+    }
 }
 
 impl Default for Room {
@@ -228,6 +235,15 @@ pub struct RGLightApp {
     pub sun: Option<crate::sunlight::SunResults>,
     /// Hours of sun over the chosen day, with sunlight.
     pub sun_hours: Option<crate::sunlight::SunHours>,
+    /// Electric light of the whole floor, when the room has doors to other rooms or the
+    /// 3D view shows the whole floor.
+    pub floor: Option<crate::floor::FloorResult>,
+    /// Doors of the room on screen with no room found behind their wall (opening indices),
+    /// and how many doors join it to another room.
+    pub unmatched_doors: Vec<usize>,
+    pub joined_doors: usize,
+    /// Prepared scenes of the other rooms of the floor, by room index.
+    floor_cache: std::collections::HashMap<usize, (Scene, Arc<Prepared>)>,
     /// Clock time while the sun is played through the day (not saved, not undone).
     pub sun_play: Option<f64>,
     sun_play_last: f64,
@@ -339,6 +355,10 @@ impl RGLightApp {
             daylight: None,
             sun: None,
             sun_hours: None,
+            floor: None,
+            floor_cache: Default::default(),
+            unmatched_doors: Vec::new(),
+            joined_doors: 0,
             sun_play: None,
             sun_play_last: 0.0,
             layer: Layer::Electric,
@@ -981,38 +1001,20 @@ impl RGLightApp {
         let furniture: Vec<_> = room.furniture.iter().map(FurnitureItem::to_calc).collect();
         let margin = room.margin.min(span.x.min(span.y) / 2.0 - 0.05).max(0.0);
         self.grid = CalcGrid::horizontal_in(&outline, room.workplane, margin, spacing, &furniture);
-        self.luminaires.clear();
-        self.luminaire_source.clear();
         // Luminaires are never above the ceiling; those set higher are put at it.
         let ceiling = crate::room::ceiling(room, &outline);
-        self.lowered = 0;
-        for (gi, g) in self.groups.iter().enumerate() {
-            let Some(entry) = g.luminaire.and_then(|i| self.library.get(i)) else { continue };
-            if !g.enabled {
-                continue;
-            }
-            for (pi, p) in g.positions(&outline).into_iter().enumerate() {
-                let top = ceiling.at(p);
-                let z = if g.on_ceiling { top } else { g.mounting_height.min(top) };
-                if !g.on_ceiling && g.mounting_height > top + 1e-6 {
-                    self.lowered += 1;
-                }
-                self.luminaires.push(LuminaireInstance {
-                    rotation_deg: g.rotation_of(pi),
-                    tilt_deg: g.tilt_deg,
-                    dimming: g.dimming,
-                    // On the ceiling: square to it, so a slope tilts the luminaire with it.
-                    mount: if g.on_ceiling {
-                        glam::DQuat::from_rotation_arc(DVec3::NEG_Z, ceiling.normal_at(p))
-                    } else {
-                        glam::DQuat::IDENTITY
-                    },
-                    ..LuminaireInstance::new(entry.photometry.clone(), p.extend(z))
-                });
-                let point = (g.arrangement == Arrangement::Individual).then_some(pi);
-                self.luminaire_source.push((gi, point));
-            }
-        }
+        let built = crate::floor::luminaires(room, &self.groups, &outline, &self.library);
+        (self.luminaires, self.luminaire_source, self.lowered) = (built.luminaires, built.sources, built.lowered);
+        // The other rooms of the floor plan, and the doors between them.
+        let floor_plan = crate::floor::plan(self, room, &outline);
+        let doors: Vec<usize> = (0..room.openings.len()).filter(|&k| !room.openings[k].lets_daylight_in()).collect();
+        (self.unmatched_doors, self.joined_doors) = match &floor_plan {
+            Some(f) => (
+                f.doors.unmatched.iter().filter(|u| u.0 == f.active).map(|u| u.1).collect(),
+                f.doors.links.iter().filter(|l| l.a.0 == f.active || l.b.0 == f.active).count(),
+            ),
+            None => (doors, 0),
+        };
         self.floor_area = geometry::signed_area(&outline).abs();
         let started = std::time::Instant::now();
         let mf = room.maintenance_factor;
@@ -1030,27 +1032,15 @@ impl RGLightApp {
             }
             self.solution = None;
         }
-        let reflectances = if room.interreflections {
-            Reflectances { ceiling: room.ceiling_reflectance, walls: room.wall_reflectance, floor: room.floor_reflectance }
-        } else {
-            Reflectances { ceiling: 0.0, walls: 0.0, floor: 0.0 }
-        };
-        let mut scene = Scene::new(outline.clone(), room.height, reflectances);
-        scene.ceiling = room.slope.planes(room.height, &outline);
-        if coarse {
-            scene.max_patches = 500;
+        let mut scene = crate::floor::scene(room, &outline, coarse);
+        // Doors entered in the rooms next door open into this room too.
+        if let Some(f) = &floor_plan {
+            scene.openings.extend(f.doors.extra[f.active].iter().cloned());
         }
-        scene.furniture = furniture
-            .into_iter()
-            .map(|mut f| {
-                if !room.interreflections {
-                    f.reflectance = 0.0;
-                }
-                f
-            })
-            .collect();
-        scene.openings = room.openings.iter().map(crate::openings::OpeningItem::to_calc).collect();
-        let prepared = if self.luminaires.is_empty() && room.openings.is_empty() {
+        // The whole floor is calculated when light passes to or from another room, or the
+        // 3D view shows the whole floor (not while dragging: the room alone keeps it quick).
+        let floor_plan = floor_plan.filter(|f| !draft && (f.active_linked() || self.view3d.whole_floor));
+        let prepared = if self.luminaires.is_empty() && room.openings.is_empty() && floor_plan.is_none() {
             None
         } else {
             match &self.prepared {
@@ -1065,7 +1055,7 @@ impl RGLightApp {
         // Outside obstructions matter only to daylight: added after the room's preparation.
         scene.obstructions = room.obstructions.iter().map(crate::obstructions::ObstructionItem::to_calc).collect();
         // Daylight does not depend on the luminaires: keep it while only they change.
-        if room.openings.is_empty() {
+        if !room.daylight_openings() {
             self.daylight = None;
             self.daylight_key = None;
         } else if let Some(prepared) = &prepared {
@@ -1081,7 +1071,7 @@ impl RGLightApp {
         // Sunlight at one moment: also independent of the luminaires.
         let moment = room.sun.moment(room.daylight.ground_reflectance);
         match &prepared {
-            Some(prepared) if room.sun.enabled && !room.openings.is_empty() => {
+            Some(prepared) if room.sun.enabled && room.daylight_openings() => {
                 let key = (scene.clone(), moment, [room.workplane, margin, spacing]);
                 if self.sun.is_none() || self.sun_key.as_ref() != Some(&key) {
                     let sol = Arc::new(calc::daylight::solve_moment(&scene, prepared, moment, 1e-4));
@@ -1098,7 +1088,7 @@ impl RGLightApp {
         }
         // Hours of sun over the day: independent of the time of day and the sky.
         match &prepared {
-            Some(prepared) if room.sun.enabled && !room.openings.is_empty() => {
+            Some(prepared) if room.sun.enabled && room.daylight_openings() => {
                 let day = crate::sunlight::SunInputs { hour: 0.0, sky: Default::default(), ..room.sun.clone() };
                 let key = (scene.clone(), day, [room.workplane, margin, spacing]);
                 if self.sun_hours.is_none() || self.sun_hours_key.as_ref() != Some(&key) {
@@ -1112,9 +1102,25 @@ impl RGLightApp {
                 self.sun_hours_key = None;
             }
         }
-        if !only_time && let (false, Some(prepared)) = (self.luminaires.is_empty(), &prepared) {
-            let sol = Arc::new(radiosity::solve_prepared(prepared, &self.luminaires, 1e-4));
-            let direct = compute_grid_direct(&self.luminaires, &self.grid, mf, &sol);
+        if !only_time {
+            self.floor = None;
+        }
+        let lit = !self.luminaires.is_empty() || floor_plan.as_ref().is_some_and(|f| f.active_linked());
+        if !only_time && let (true, Some(prepared)) = (lit, &prepared) {
+            let (sol, direct) = match &floor_plan {
+                Some(f) => {
+                    let floor = crate::floor::solve(f, prepared, &self.luminaires, &self.library, &mut self.floor_cache);
+                    let sol = Arc::new(floor.solution.rooms[floor.active].clone());
+                    let direct = calc::floor::compute_grid(&floor.solution, floor.active, &self.luminaires, &self.grid, mf, true);
+                    self.floor = Some(floor);
+                    (sol, direct)
+                }
+                None => {
+                    let sol = Arc::new(radiosity::solve_prepared(prepared, &self.luminaires, 1e-4));
+                    let direct = compute_grid_direct(&self.luminaires, &self.grid, mf, &sol);
+                    (sol, direct)
+                }
+            };
             self.direct_avg = direct.stats.avg;
             self.solution = Some(sol.clone());
             if !draft {
@@ -1137,7 +1143,10 @@ impl RGLightApp {
                     walls: sol.average_illuminance(radiosity::Surface::is_wall) * mf,
                     floor: sol.average_illuminance(|s| s == radiosity::Surface::Floor) * mf,
                 });
-                compute_grid_total(&self.luminaires, &self.grid, mf, Some(&sol))
+                match &self.floor {
+                    Some(f) => calc::floor::compute_grid(&f.solution, f.active, &self.luminaires, &self.grid, mf, false),
+                    None => compute_grid_total(&self.luminaires, &self.grid, mf, Some(&sol)),
+                }
             } else {
                 direct
             });
@@ -1151,7 +1160,9 @@ impl RGLightApp {
     pub fn illuminance_at(&self, point: DVec3, normal: DVec3) -> Option<(f64, f64)> {
         let sol = self.solution.as_ref()?;
         let mf = self.room.maintenance_factor;
-        let direct = sol.direct_at(&self.luminaires, point, normal) * mf;
+        // With the floor calculated, luminaires next door shine in through doors too.
+        let through = self.floor.as_ref().map_or(0.0, |f| f.solution.through_at(f.active, point, normal));
+        let direct = (sol.direct_at(&self.luminaires, point, normal) + through) * mf;
         let reflected = if self.room.interreflections { sol.indirect_at(point, normal) * mf } else { 0.0 };
         Some((direct, reflected))
     }
@@ -1586,6 +1597,17 @@ impl RGLightApp {
         ui.separator();
         ui.heading("Windows and daylight");
         crate::openings::openings_panel(ui, &mut self.room, &self.outline, &mut self.open_opening, centre);
+        for &k in &self.unmatched_doors {
+            let name = self.room.openings.get(k).map_or("Door".to_string(), |o| format!("{} {}", o.name, k + 1));
+            ui.colored_label(
+                Color32::from_rgb(230, 170, 40),
+                format!("⚠ {name}: no room found behind its wall. Rooms are joined when both were taken from the same floor plan and their walls face each other, at most {:.1} m apart.", crate::floor::MAX_WALL_THICKNESS),
+            );
+        }
+        if self.joined_doors > 0 {
+            let s = if self.joined_doors == 1 { "" } else { "s" };
+            ui.label(RichText::new(format!("{} door{s} or internal opening{s} join this room to the rooms next door: their light is calculated together.", self.joined_doors)).weak().small());
+        }
         if let Some(d) = &self.daylight {
             let s = &d.grid.stats;
             egui::Grid::new("daylight_results").num_columns(2).striped(true).show(ui, |ui| {
@@ -1600,7 +1622,7 @@ impl RGLightApp {
                     ui.end_row();
                 }
             });
-            let rooflights_only = self.room.openings.iter().all(|o| o.kind == crate::openings::OpeningKind::Rooflight);
+            let rooflights_only = self.room.openings.iter().filter(|o| o.lets_daylight_in()).all(|o| o.kind == crate::openings::OpeningKind::Rooflight);
             let checks = crate::openings::en17037(&self.room.daylight, d, rooflights_only);
             let met = checks.iter().filter(|c| c.met()).count();
             let colour = if met == checks.len() { Color32::from_rgb(40, 150, 70) } else { Color32::from_rgb(210, 60, 50) };
@@ -1616,13 +1638,13 @@ impl RGLightApp {
             });
         }
 
-        if !self.room.openings.is_empty() {
+        if self.room.daylight_openings() {
             ui.add_space(6.0);
             ui.strong("Outside obstructions");
             crate::obstructions::obstructions_panel(ui, &mut self.room, &self.outline, &mut self.open_obstruction);
         }
 
-        if !self.room.openings.is_empty() {
+        if self.room.daylight_openings() {
             ui.add_space(6.0);
             ui.strong("Sunlight");
             crate::sunlight::sun_panel(ui, &mut self.room.sun);

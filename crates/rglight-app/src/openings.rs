@@ -49,6 +49,10 @@ pub struct OpeningItem {
     /// Missing in projects from before reveals were added, which had none.
     #[serde(default)]
     pub reveal: f64,
+    /// A wall opening into another room (a door or internal glazing) rather than a window
+    /// to the outside: no daylight comes in; light passes to and from the room on the other
+    /// side of the wall (taken from the same floor plan).
+    pub internal: bool,
 }
 
 impl Default for OpeningItem {
@@ -78,7 +82,18 @@ impl OpeningItem {
             frame_factor: 0.80,
             dirt_factor: 0.90,
             reveal: 0.2,
+            internal: false,
         }
+    }
+
+    /// A 0.9 × 2.1 m open doorway into another room.
+    pub fn door(wall: usize, offset: f64) -> Self {
+        Self { name: "Door".into(), width: 0.9, sill: 0.0, height: 2.1, glazed: false, reveal: 0.0, internal: true, ..Self::window(wall, offset) }
+    }
+
+    /// Whether daylight comes in through it (a window or rooflight, not a door).
+    pub fn lets_daylight_in(&self) -> bool {
+        !(self.internal && self.kind == OpeningKind::Window)
     }
 
     /// A 1.2 × 1.2 m glazed rooflight.
@@ -110,7 +125,14 @@ impl OpeningItem {
                 rotation_deg: self.rotation_deg,
             },
         };
-        Opening { placement, transmittance: self.effective_transmittance(), glazed: self.glazed, depth: self.reveal.max(0.0) }
+        let internal = !self.lets_daylight_in();
+        Opening {
+            placement,
+            transmittance: self.effective_transmittance(),
+            glazed: self.glazed,
+            depth: if internal { 0.0 } else { self.reveal.max(0.0) },
+            internal,
+        }
     }
 
     /// Ends of a window along its wall in plan, clamped to the wall.
@@ -295,6 +317,13 @@ pub fn openings_panel(
             room.openings.push(OpeningItem::rooflight(centre));
             *open = Some(room.openings.len() - 1);
         }
+        if ui.button("Door").on_hover_text("An opening into the room next door, taken from the same floor plan").clicked() {
+            let (k, len) = (0..outline.len())
+                .map(|k| (k, outline[k].distance(outline[(k + 1) % outline.len()])))
+                .fold((0, 0.0), |best, w| if w.1 > best.1 { w } else { best });
+            room.openings.push(OpeningItem::door(k, ((len - 0.9) / 2.0).max(0.0)));
+            *open = Some(room.openings.len() - 1);
+        }
     });
     if room.openings.is_empty() {
         ui.label(
@@ -335,7 +364,14 @@ pub fn openings_panel(
                         num(ui, "From wall start (m)", &mut item.offset, 0.0..=1000.0);
                         num(ui, "Width (m)", &mut item.width, 0.05..=1000.0);
                         num(ui, "Sill height (m)", &mut item.sill, 0.0..=50.0);
-                        num(ui, "Window height (m)", &mut item.height, 0.05..=50.0);
+                        num(ui, if item.internal { "Height (m)" } else { "Window height (m)" }, &mut item.height, 0.05..=50.0);
+                        ui.label("Leads");
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut item.internal, false, "Outside");
+                            ui.selectable_value(&mut item.internal, true, "Into another room")
+                                .on_hover_text("A door or internal glazing: light passes between this room and the one on the other side of the wall");
+                        });
+                        ui.end_row();
                     }
                     OpeningKind::Rooflight => {
                         num(ui, "Centre x (m)", &mut item.x, -1000.0..=1000.0);
@@ -349,7 +385,9 @@ pub fn openings_panel(
                     OpeningKind::Window => "Reveal depth (m)",
                     OpeningKind::Rooflight => "Well depth (m)",
                 };
-                num(ui, reveal, &mut item.reveal, 0.0..=5.0);
+                if item.lets_daylight_in() {
+                    num(ui, reveal, &mut item.reveal, 0.0..=5.0);
+                }
                 ui.label("Glazing");
                 ui.checkbox(&mut item.glazed, "Glazed").on_hover_text("Off: an open, unglazed opening");
                 ui.end_row();
@@ -403,7 +441,7 @@ pub fn openings_panel(
         room.openings.remove(k);
     }
 
-    if !room.openings.is_empty() {
+    if room.openings.iter().any(OpeningItem::lets_daylight_in) {
         ui.add_space(4.0);
         egui::Grid::new("daylight_settings").num_columns(2).show(ui, |ui| {
             let d = &mut room.daylight;

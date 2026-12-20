@@ -22,7 +22,7 @@ const OLD_FORMAT_TAG: &str = "lightplan-project";
 /// 7: several rooms, each with its own luminaire groups.
 /// 8: sloped ceilings, window reveals, luminaires on the ceiling.
 /// 9: buildings outside (obstructions).
-const VERSION: u32 = 9;
+const VERSION: u32 = 10;
 
 #[derive(Serialize, Deserialize)]
 pub struct ProjectFile {

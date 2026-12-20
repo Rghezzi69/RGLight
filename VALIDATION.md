@@ -48,6 +48,7 @@ illuminance 100 lx).
 | TC16 Sloped ceilings | Closed rooms under a gable (pitched) and a mono-pitch ceiling, isotropic source: total surface area, flux received directly, average reflected illuminance (ρ = 0.5, 0.8); and the daylight factor under a rooflight set in the slope | Exact surface areas; flux balance as TC4; brute-force integration for the tilted rooflight | 14 | 0.22 % | 1 % |
 | TC17 Obstructions outside | Buildings outside the window of TC9: a long block 8 m away and 10 m high, and a 15 m block to one side, under the uniform and CIE overcast skies, on the floor and on vertical planes; a block as bright as the sky (uniform sky, ground and block reflectance 1), which must disappear; and the block's shadow on the window with the sun 30° high | Brute-force integration with an independent ray–box test, faces of luminance ρ·E/π with E from half the sky (vertical sky illuminance integrated numerically) and half the ground; exact equality; geometry: the window lit above z = 5 − 6 tan 30° | 28 | 0.43 % | 1 % |
 | TC18 Hours of sun | Hours with the sun up at five latitudes on solstices and equinoxes, counted every minute; on the equator at the equinox, the hours of sun at the reference point of a window facing east and one facing west, and of the east window behind a block 6 m away and 8 m high | Day length 2·acos(−tan φ tan δ)/15°; the sun rising due east and passing overhead gives exactly 6 h on each window; the block hides the sun until it is atan(6.7/6) high | 9 | 0.28 % | 0.5 % |
+| TC19 Light between rooms | Two 4 × 4 × 3 m rooms joined by a 1 × 2.1 m door, a point source in one: light leaving through the door equals light arriving in the next room (ρ 0.2, 0.5, 0.8). Then two halves of an 8 × 4 m room joined by an opening the size of the whole wall, against the room calculated in one piece, on a 0.5 m grid at the workplane in each half | Flux balance; the undivided room with 7200 patches | 64 + 64 | 0.27 % (flux), 0.00 % (direct light), 4.5 % (far half, ρ 0.5) | 5 % |
 
 ### Area sources: why it matters
 
@@ -66,6 +67,11 @@ distance, which keeps the error under 1 %.
   sky and ground in front of it, so buildings do not shade the ground or each
   other's faces. Window reveals and rooflight wells block light (TC15) but do
   not reflect it.
+- **Light between rooms, in full**: light reflected onto a door passes on as
+  even, diffuse light, so its direction is lost (TC19, up to 4.5 % low in the far
+  room with a whole wall open; much less with an ordinary door). Daylight does not
+  pass between rooms, and wall grids and glare count light from the next room as
+  reflected light only.
 - **CIE general skies other than overcast and uniform** (ISO 15469 types 2–15).
   For sunlight, a clear or partly cloudy sky's diffuse light is taken as
   uniform, and the outdoor illuminances follow the IES daylight availability

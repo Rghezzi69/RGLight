@@ -13,6 +13,18 @@ Notable changes to RGLight, newest first. Dates are when the version was release
   recalculates the electric light.
 - The view selector wraps onto a second line when the window is narrow.
 - New accuracy case TC18 (hours of sun).
+- Doors and internal openings: "Door" in the openings list, and windows can lead into
+  another room (internal glazing). Rooms taken from the same floor plan are joined where
+  a door in one room's wall faces the next room's wall (at most 0.6 m apart), and their
+  electric light is calculated together: luminaires next door shine in through the
+  opening, and light reflected onto it passes on. A door with no room behind it is
+  flagged. Doors do not let daylight in.
+- Whole floor in 3D: a "Whole floor" box shows the other rooms of the floor plan around
+  the one being edited, with their electric light, luminaires and hover values.
+- Doors are drawn brown on the plan and in 3D (green-grey when glazed).
+- The report explains how light between rooms is calculated.
+- New accuracy case TC19 (light between rooms).
+- Projects save as version 10.
 
 ## [0.2.0] - 2026-12-20
 
