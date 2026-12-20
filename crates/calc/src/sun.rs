@@ -105,6 +105,32 @@ pub fn sunrise_sunset(latitude: f64, longitude: f64, year: i32, month: u32, day:
     Some((cross(start, noon), cross(noon, end)))
 }
 
+/// The sun through a day, for sun-hours: one direction (room coordinates) per step of
+/// `step_min` minutes of local clock time, taken at the middle of the step, with the step's
+/// length in hours. Only steps with the sun higher than `min_altitude_deg` are kept.
+#[allow(clippy::too_many_arguments)]
+pub fn day_steps(
+    latitude: f64,
+    longitude: f64,
+    year: i32,
+    month: u32,
+    day: u32,
+    utc_offset: f64,
+    north_deg: f64,
+    step_min: f64,
+    min_altitude_deg: f64,
+) -> Vec<(DVec3, f64)> {
+    let step = step_min.clamp(0.5, 60.0) / 60.0;
+    let n = (24.0 / step).round() as usize;
+    (0..n)
+        .filter_map(|k| {
+            let local = (k as f64 + 0.5) * step;
+            let p = position(latitude, longitude, year, month, day, local - utc_offset);
+            (p.altitude_deg > min_altitude_deg.max(0.0)).then(|| (direction(&p, north_deg), step))
+        })
+        .collect()
+}
+
 /// Unit vector towards the sun in room coordinates (x right, y up the plan, z up), with
 /// north at `north_deg` clockwise from the plan's up direction.
 pub fn direction(sun: &SunPosition, north_deg: f64) -> DVec3 {

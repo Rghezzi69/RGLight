@@ -338,6 +338,10 @@ impl Builder {
             plan_page(r, app, Layer::Sunlight);
             sun_results(r, app);
         }
+        if app.sun_hours.is_some() {
+            plan_page(r, app, Layer::SunHours);
+            sun_hours_results(r, app);
+        }
         r.room = None;
         self.used.extend(app.groups.iter().filter(|g| g.enabled).filter_map(|g| g.luminaire));
         if app.room.interreflections {
@@ -386,6 +390,10 @@ fn room_part(app: &RGLightApp, name: Option<&str>) -> RoomPart {
     if let Some(s) = &app.sun {
         let i = &app.room.sun;
         rows.push(("Sunlight", format!("{} {}: average {:.0} lx, {:.0} % in direct sun", i.date_text(), crate::sunlight::clock(i.hour), s.grid.stats.avg, s.sunlit * 100.0)));
+    }
+    if let Some(h) = &app.sun_hours {
+        let best = h.best_window().map_or(String::new(), |b| format!(", best window {b:.1} h"));
+        rows.push(("Hours of sun", format!("{}: workplane average {:.1} h{best}", app.room.sun.date_text(), h.grid.stats.avg)));
     }
     let checks = app.result.is_some().then(|| {
         let checks = standards::check(&crate::results::requirement(app), &crate::results::achieved(app));
@@ -702,11 +710,13 @@ fn plan_page(r: &mut Report, app: &RGLightApp, layer: Layer) {
         Layer::Electric => "Plan: illuminance on the workplane",
         Layer::DaylightFactor => "Plan: daylight factor on the workplane",
         Layer::Sunlight => "Plan: sunlight on the workplane",
+        Layer::SunHours => "Plan: hours of direct sun on the workplane",
     });
     let shown = match layer {
         Layer::Electric => app.result.as_ref(),
         Layer::DaylightFactor => app.daylight.as_ref().map(|d| &d.grid),
         Layer::Sunlight => app.sun.as_ref().map(|s| &s.grid),
+        Layer::SunHours => app.sun_hours.as_ref().map(|s| &s.grid),
     };
     let (unit, decimals) = (layer.unit(), layer.decimals());
     if app.outline.len() < 3 {
@@ -1000,6 +1010,65 @@ fn sun_results(r: &mut Report, app: &RGLightApp) {
     );
 }
 
+/// Hours of sun statistics and the EN 17037 exposure check, below the hours-of-sun plan.
+fn sun_hours_results(r: &mut Report, app: &RGLightApp) {
+    let Some(h) = &app.sun_hours else { return };
+    let i = &app.room.sun;
+    let st = &h.grid.stats;
+    r.table(
+        &[
+            col("Workplane", 150.0, Align::Left),
+            col("Average h", 70.0, Align::Right),
+            col("Minimum h", 70.0, Align::Right),
+            col("Maximum h", 70.0, Align::Right),
+            col("Sun up h", 70.0, Align::Right),
+        ],
+        &[vec![
+            cell(format!("{:.2} m, {:.2} m border", app.room.workplane, app.room.margin)),
+            cell(format!("{:.1}", st.avg)),
+            cell(format!("{:.1}", st.min)),
+            cell(format!("{:.1}", st.max)),
+            cell(format!("{:.1}", h.day_hours)),
+        ]],
+    );
+    if !h.windows.is_empty() {
+        let rows: Vec<Vec<_>> = h
+            .windows
+            .iter()
+            .map(|&(k, hours)| {
+                let name = crate::sunlight::window_name(&app.room.openings, k);
+                let level = crate::sunlight::EXPOSURE_TARGETS.iter().rev().find(|t| hours + 1e-9 >= t.1).map_or("not met", |t| t.0);
+                vec![cell(name), cell(format!("{hours:.1}")), cell(level.to_string())]
+            })
+            .collect();
+        r.table(&[col("Window (reference point)", 200.0, Align::Left), col("Hours of sun", 90.0, Align::Right), col("EN 17037 level", 120.0, Align::Left)], &rows);
+    }
+    let best = h.best_window();
+    let verdict = match best {
+        Some(b) => match crate::sunlight::EXPOSURE_TARGETS.iter().rev().find(|t| b + 1e-9 >= t.1) {
+            Some(t) => format!("EN 17037 exposure to sunlight: {} ({b:.1} h at the best window; minimum 1.5 h, medium 3 h, high 4 h).", t.0),
+            None => format!("EN 17037 exposure to sunlight: not met ({b:.1} h at the best window; the minimum is 1.5 h)."),
+        },
+        None => "There are no windows, so EN 17037 exposure to sunlight is not assessed.".to_string(),
+    };
+    r.para(&verdict, 9.0, BLACK);
+    let period = if i.latitude >= 0.0 { "1 February to 21 March" } else { "1 August to 21 September" };
+    let date_note = if i.in_exposure_period() { String::new() } else { format!(" EN 17037 uses a day from {period}; this one is outside it.") };
+    r.para(
+        &format!(
+            "{}, {}. Hours of direct sun counted every {:.0} minutes through the day, with sun lower than {:.1}° left out. \
+             Each window's reference point is on its inner face, at the middle of its width, at least 1.2 m above the floor \
+             and 0.3 m above the sill.{date_note}",
+            i.place_text(),
+            i.date_text(),
+            crate::sunlight::SUN_HOURS_STEP_MIN,
+            i.min_altitude_deg,
+        ),
+        8.5,
+        GREY,
+    );
+}
+
 fn capitalise(s: &str) -> String {
     let mut c = s.chars();
     c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str())
@@ -1191,8 +1260,8 @@ fn notes(r: &mut Report, reflected: (bool, bool), daylight: bool, sun: bool) {
              chosen sky, with a uniform sky luminance for clear and partly cloudy skies and the CIE overcast distribution for \
              an overcast sky. Those model coefficients were entered by hand: check them before relying on absolute values.",
             "Direct sun reaches a point when the ray towards the sun leaves through an opening without crossing a wall, the \
-             ceiling or furniture. Window reveals, shading devices and outside buildings are not modelled, so real sun \
-             patches can be smaller. The ground outside is lit by the sun and the sky.",
+             ceiling or furniture. Window reveals and outside buildings block it; blinds and shading devices are not \
+             modelled, so real sun patches can be smaller. The ground outside is lit by the sun and the sky.",
         ] {
             r.para(s, 9.0, BLACK);
         }
@@ -1360,6 +1429,38 @@ mod tests {
         app.room.sun.hour = 0.0;
         app.recalculate_now();
         assert_eq!(app.sun.as_ref().unwrap().grid.stats.max, 0.0);
+    }
+
+    #[test]
+    fn hours_of_sun_at_north_and_south_windows_in_a_sydney_winter() {
+        let mut app = sample_app();
+        // Wall 0 is the south wall (plan up is north), wall 2 the north wall.
+        app.room.openings.push(crate::openings::OpeningItem::window(0, 2.0));
+        app.room.openings.push(crate::openings::OpeningItem::window(2, 2.0));
+        app.room.openings[1].name = "North window".into();
+        app.room.sun.enabled = true;
+        app.recalculate_now();
+        let h = app.sun_hours.as_ref().expect("hours of sun");
+        assert!((9.5..10.5).contains(&h.day_hours), "Sydney in June has about 10 h of sun: {}", h.day_hours);
+        let at = |k: usize| h.windows.iter().find(|w| w.0 == k).unwrap().1;
+        assert_eq!(at(0), 0.0, "the winter sun never reaches a south window in Sydney");
+        assert!(at(1) > 4.0, "a north window gets most of the day: {}", at(1));
+        assert_eq!(h.best_window(), Some(at(1)));
+        assert!(h.grid.stats.max > 0.5 && h.grid.stats.max <= h.day_hours + 1e-9);
+        // Playing the day changes what is shown, not the project.
+        let noon = app.sun.as_ref().unwrap().position.altitude_deg;
+        let electric = app.result.as_ref().unwrap().stats.avg;
+        app.sun_play = Some(9.0);
+        app.recalculate_now();
+        assert_eq!(app.result.as_ref().unwrap().stats.avg, electric, "the electric light is kept");
+        assert!(app.sun.as_ref().unwrap().position.altitude_deg < noon - 5.0);
+        assert_eq!(app.room.sun.hour, 12.0);
+        app.sun_play = None;
+        // In the report.
+        let all = texts(&layout(&app, "Sun", "2026-12-20"));
+        for needle in ["Plan: hours of direct sun", "North window 2", "EN 17037 exposure to sunlight: high", "this one is outside it"] {
+            assert!(all.iter().any(|t| t.contains(needle)), "missing {needle}");
+        }
     }
 
     #[test]

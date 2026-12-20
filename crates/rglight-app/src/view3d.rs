@@ -353,7 +353,11 @@ fn build_mesh(app: &RGLightApp, sol: &RadiositySolution, view: &View3d, layer: L
     let display_reflectance = |s: Surface| app.display_reflectance(s);
 
     // Maintained illuminance per patch, and per shared corner for smooth shading.
-    let lux: Vec<f64> = (0..sol.patches.len()).map(|k| sol.illuminance(k) * mf).collect();
+    let hours = app.sun_hours.as_ref().filter(|h| layer == Layer::SunHours && h.patches.len() == sol.patches.len());
+    let lux: Vec<f64> = match hours {
+        Some(h) => h.patches.clone(),
+        None => (0..sol.patches.len()).map(|k| sol.illuminance(k) * mf).collect(),
+    };
     let mut corners: HashMap<(usize, i64, i64, i64), (f64, u32)> = HashMap::new();
     for (p, &e) in sol.patches.iter().zip(&lux) {
         for &c in &p.polygon {
@@ -380,6 +384,10 @@ fn build_mesh(app: &RGLightApp, sol: &RadiositySolution, view: &View3d, layer: L
     }
     if let Some(r) = workplane {
         scale_max = scale_max.max(r.stats.max);
+    }
+    // Hours of sun: the scale runs to the hours the sun is up.
+    if let Some(h) = hours {
+        scale_max = h.day_hours;
     }
     let scale_max = scale_max.max(1e-9);
 
@@ -593,7 +601,7 @@ pub fn view_3d(ui: &mut egui::Ui, app: &mut RGLightApp, frame: &eframe::Frame) {
     let layer = app.shown_layer();
     // Hold the solution locally so the view settings can change below.
     let day = app.daylight.as_ref().filter(|_| layer == Layer::DaylightFactor).map(|d| d.solution.clone());
-    let sun = app.sun.as_ref().filter(|_| layer == Layer::Sunlight).map(|s| s.solution.clone());
+    let sun = app.sun.as_ref().filter(|_| matches!(layer, Layer::Sunlight | Layer::SunHours)).map(|s| s.solution.clone());
     let electric = app.solution.clone();
     let sol: &RadiositySolution = match (&day, &sun, &electric) {
         (Some(d), _, _) => &d.radiosity,
@@ -666,6 +674,16 @@ pub fn view_3d(ui: &mut egui::Ui, app: &mut RGLightApp, frame: &eframe::Frame) {
             resp.clone().on_hover_ui_at_pointer(|ui| {
                 ui.strong(&hit.what);
                 ui.label(RichText::new("lets daylight in").weak());
+            });
+        } else if let Some(hit) = hit.as_ref().filter(|_| layer == Layer::SunHours)
+            && let Some(h) = &app.sun_hours
+        {
+            let hours = h.at(hit.point + hit.normal * 1e-6, hit.normal);
+            resp.clone().on_hover_ui_at_pointer(|ui| {
+                ui.strong(&hit.what);
+                let p = hit.point;
+                ui.label(format!("x {:.2}  y {:.2}  z {:.2} m", p.x, p.y, p.z));
+                ui.label(RichText::new(format!("{hours:.1} h of direct sun")).monospace().strong());
             });
         } else if let Some(hit) = hit.as_ref().filter(|_| layer == Layer::Sunlight)
             && let Some((s, d, r)) = app.sunlight_at(hit.point + hit.normal * 1e-6, hit.normal)
@@ -744,6 +762,7 @@ fn shown_grid(app: &RGLightApp, layer: Layer) -> Option<&GridResult> {
         Layer::Electric => app.result.as_ref(),
         Layer::DaylightFactor => app.daylight.as_ref().map(|d| &d.grid),
         Layer::Sunlight => app.sun.as_ref().map(|s| &s.grid),
+        Layer::SunHours => app.sun_hours.as_ref().map(|s| &s.grid),
     }
 }
 

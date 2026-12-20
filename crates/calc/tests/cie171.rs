@@ -977,3 +977,42 @@ fn tc17_obstructions_outside() {
     let worst = t.finish();
     assert!(worst < 1e-2, "worst error {:.3} %", worst * 100.0);
 }
+
+// ------------------------------------------------- 18. hours of sun
+
+/// Hours of sun over a day. Day length: the hours with the sun up, summed over the steps
+/// of the day, against 2·acos(−tan φ tan δ)/15° (δ at noon). On the equator at the equinox
+/// the sun rises due east and climbs straight overhead, so the reference point of a window
+/// facing east (or west) sees it for exactly 6 h, from sunrise to noon (noon to sunset). A
+/// long block 6 m in front of the east window, 8 m high, hides the sun until it is
+/// atan((8 − 1.3)/6) high: that takes atan(6.7/6)/15° hours away.
+#[test]
+fn tc18_hours_of_sun() {
+    use calc::sun;
+    let step = 1.0; // minutes
+    let mut t = Table::new("TC18 hours of sun");
+    for (lat, m, d) in [(0.0, 3, 20), (30.0, 6, 21), (50.0, 12, 21), (50.0, 6, 21), (-40.0, 9, 22), (-40.0, 6, 21)] {
+        let steps = sun::day_steps(lat, 0.0, 2026, m, d, 0.0, 0.0, step, 0.0);
+        let decl = sun::position(lat, 0.0, 2026, m, d, 12.0).declination_deg.to_radians();
+        let reference = 2.0 * (-lat.to_radians().tan() * decl.tan()).acos().to_degrees() / 15.0;
+        t.add(format!("day length at {lat}°, {d}/{m}"), reference, steps.iter().map(|(_, h)| h).sum::<f64>());
+    }
+    let hours_at_window = |north_deg: f64, block: Option<Block>| {
+        let mut scene = facade_scene(1.0, false);
+        if let Some(b) = block {
+            scene.obstructions.push(b.obstruction(0.2));
+        }
+        let d = Daylight::new(&scene, DaylightSettings::default());
+        let (_, p, n) = d.window_reference_points()[0];
+        assert!((p.z - 1.3).abs() < 1e-9 && (p.x - 2.0).abs() < 1e-9, "reference point {p}");
+        let steps = sun::day_steps(0.0, 0.0, 2026, 3, 20, 0.0, north_deg, step, 0.0);
+        d.sun_hours_at(p, n, &steps, None)
+    };
+    // The window faces −y on the plan; north 90° clockwise of plan-up turns it to face east.
+    t.add("east window, equator, equinox", 6.0, hours_at_window(90.0, None));
+    t.add("west window, equator, equinox", 6.0, hours_at_window(-90.0, None));
+    let lost = (6.7f64 / 6.0).atan().to_degrees() / 15.0;
+    t.add("east window behind a block 6 m away, 8 m high", 6.0 - lost, hours_at_window(90.0, Some(Block { x: (-100.0, 100.0), y: (-30.0, -6.0), h: 8.0 })));
+    let worst = t.finish();
+    assert!(worst < 5e-3, "worst error {:.3} %", worst * 100.0);
+}

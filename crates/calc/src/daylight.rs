@@ -263,6 +263,8 @@ struct Aperture {
     plane: Option<crate::ceiling::CeilingPlane>,
     /// Convex plan pieces the rectangle is cut to (rooflights reaching outside the room).
     clip: Option<Vec<Vec<DVec2>>>,
+    /// Index of the opening in the scene.
+    source: usize,
 }
 
 impl Aperture {
@@ -325,7 +327,7 @@ impl Daylight {
         let ceiling = scene.ceiling();
         let pieces = geometry::convex_pieces(&outline);
         let mut apertures = Vec::new();
-        for o in &scene.openings {
+        for (source, o) in scene.openings.iter().enumerate() {
             let t = o.transmittance.clamp(0.0, 1.0);
             let depth = o.depth.max(0.0);
             if let Some((k, s0, s1, z0, z1)) = scene.window_rect(o) {
@@ -342,6 +344,7 @@ impl Daylight {
                     depth,
                     plane: None,
                     clip: None,
+                    source,
                 });
             } else if let Some(c) = o.roof_corners() {
                 let inside = c.iter().all(|&p| geometry::contains(&outline, p) || geometry::distance_to_boundary(&outline, p) < 1e-9)
@@ -375,6 +378,7 @@ impl Daylight {
                     depth,
                     plane: Some(plane),
                     clip,
+                    source,
                 });
             }
         }
@@ -643,6 +647,37 @@ impl Daylight {
             .sum();
         through * cos_e
     }
+}
+
+impl Daylight {
+    /// Hours of direct sun at `point` on a surface facing `normal`, over the steps of a
+    /// day from [`crate::sun::day_steps`].
+    pub fn sun_hours_at(&self, point: DVec3, normal: DVec3, steps: &[(DVec3, f64)], occluders: Option<&Occluders>) -> f64 {
+        // A fold from +0, so a point that never sees the sun shows 0 rather than −0.
+        steps.iter().filter(|(s, _)| self.sun_at(point, normal, *s, occluders) > 0.0).fold(0.0, |sum, (_, h)| sum + h)
+    }
+
+    /// EN 17037 reference points of the windows (not rooflights), with the index of the
+    /// opening in the scene: on the inner face, at the middle of the width,
+    /// at least 1.2 m above the floor and 0.3 m above the sill (and not above the head).
+    /// Each comes with the outward normal of the window, the way the sun is looked for.
+    pub fn window_reference_points(&self) -> Vec<(usize, DVec3, DVec3)> {
+        self.apertures
+            .iter()
+            .filter(|a| a.vertical)
+            .map(|a| {
+                let (z0, z1) = (a.origin.z, a.origin.z + a.u.z);
+                let z = (z0 + 0.3).max(1.2).min(z1);
+                let p = a.origin + a.v * 0.5 + DVec3::Z * (z - z0) + a.normal * 1e-4;
+                (a.source, p, -a.normal)
+            })
+            .collect()
+    }
+}
+
+/// Hours of direct sun on every point of a grid over a day's steps.
+pub fn compute_sun_hours_grid(grid: &CalcGrid, daylight: &Daylight, occluders: Option<&Occluders>, steps: &[(DVec3, f64)]) -> GridResult {
+    crate::grid_values(grid, |p| daylight.sun_hours_at(p, grid.normal, steps, occluders))
 }
 
 /// Daylight in a room at one moment (lx), with the sun.

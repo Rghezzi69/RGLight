@@ -4,6 +4,16 @@ Notable changes to RGLight, newest first. Dates are when the version was release
 
 ## [Unreleased]
 
+- Hours of sun: the hours of direct sun through the chosen day on the workplane, on every
+  surface in 3D and at each window's EN 17037 reference point, with the EN 17037 exposure
+  to sunlight check (minimum 1.5 h, medium 3 h, high 4 h) and a page in the report. Sun
+  lower than a chosen altitude can be left out.
+- Play the day: the sun moves from sunrise to sunset on the plan and in 3D, without
+  changing the project's time; "Keep this time" sets it. Changing only the time no longer
+  recalculates the electric light.
+- The view selector wraps onto a second line when the window is narrow.
+- New accuracy case TC18 (hours of sun).
+
 ## [0.2.0] - 2026-12-20
 
 The first public release. New since 0.1.0, which was not published on its own:

@@ -135,15 +135,21 @@ pub enum Layer {
     DaylightFactor,
     /// Sun, sky and reflected daylight at the chosen moment (lx).
     Sunlight,
+    /// Hours of direct sun over the chosen day (h).
+    SunHours,
 }
 
 impl Layer {
     pub fn unit(self) -> &'static str {
-        if self == Layer::DaylightFactor { "%" } else { "lx" }
+        match self {
+            Layer::DaylightFactor => "%",
+            Layer::SunHours => "h",
+            _ => "lx",
+        }
     }
 
     pub fn decimals(self) -> usize {
-        if self == Layer::DaylightFactor { 1 } else { 0 }
+        if matches!(self, Layer::DaylightFactor | Layer::SunHours) { 1 } else { 0 }
     }
 }
 
@@ -220,6 +226,11 @@ pub struct RGLightApp {
     pub daylight: Option<crate::openings::DaylightResults>,
     /// Sunlight at the chosen moment, when it is switched on and the room has openings.
     pub sun: Option<crate::sunlight::SunResults>,
+    /// Hours of sun over the chosen day, with sunlight.
+    pub sun_hours: Option<crate::sunlight::SunHours>,
+    /// Clock time while the sun is played through the day (not saved, not undone).
+    pub sun_play: Option<f64>,
+    sun_play_last: f64,
     /// What the plan and 3D views show.
     pub layer: Layer,
     /// Window or rooflight whose editor should open.
@@ -231,6 +242,8 @@ pub struct RGLightApp {
     daylight_key: Option<(Scene, calc::daylight::DaylightSettings, [f64; 3])>,
     /// Inputs of the last sunlight calculation.
     sun_key: Option<(Scene, calc::daylight::Moment, [f64; 3])>,
+    /// Inputs of the last hours-of-sun calculation (the sun settings without the time and sky).
+    sun_hours_key: Option<(Scene, crate::sunlight::SunInputs, [f64; 3])>,
     pub view3d: View3d,
     pub tab: Tab,
     pub calc_ms: f64,
@@ -325,12 +338,16 @@ impl RGLightApp {
             solution: None,
             daylight: None,
             sun: None,
+            sun_hours: None,
+            sun_play: None,
+            sun_play_last: 0.0,
             layer: Layer::Electric,
             open_opening: None,
             open_obstruction: None,
             prepared: None,
             daylight_key: None,
             sun_key: None,
+            sun_hours_key: None,
             view3d: View3d::default(),
             tab: Tab::Plan,
             calc_ms: 0.0,
@@ -882,6 +899,45 @@ impl RGLightApp {
         self.active_room = k;
     }
 
+    /// Play and stop buttons that move the sun through the day on the views. Playing
+    /// changes only what is shown: the project keeps its time.
+    fn sun_play_controls(&mut self, ui: &mut egui::Ui) {
+        let Some((rise, set)) = self.room.sun.sunrise_sunset() else {
+            self.sun_play = None;
+            return;
+        };
+        ui.horizontal(|ui| {
+            match self.sun_play {
+                None => {
+                    if ui.button("Play the day").on_hover_text("Move the sun from sunrise to sunset on the plan and in 3D").clicked() {
+                        self.sun_play = Some(rise);
+                        self.layer = Layer::Sunlight;
+                    }
+                }
+                Some(h) => {
+                    if ui.button("Stop").clicked() {
+                        self.sun_play = None;
+                    }
+                    ui.label(RichText::new(crate::sunlight::clock(h)).monospace().strong());
+                    if ui.small_button("Keep this time").on_hover_text("Set the project's time to this one").clicked() {
+                        self.room.sun.hour = (h * 12.0).round() / 12.0;
+                        self.sun_play = None;
+                    }
+                }
+            }
+        });
+        // Advance by 10 minutes once the last frame's calculation is shown, at most 8 times a second.
+        if let Some(h) = self.sun_play {
+            let now = ui.input(|i| i.time);
+            if now - self.sun_play_last >= 0.12 {
+                self.sun_play_last = now;
+                let next = h + 10.0 / 60.0;
+                self.sun_play = Some(if next > set { rise } else { next });
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn recalculate_if_needed(&mut self) {
         // While furniture is being dragged, a coarser draft keeps the view responsive;
         // the full calculation runs when the drag ends.
@@ -889,11 +945,16 @@ impl RGLightApp {
         // moving luminaires reuses the room's form factors at full resolution.
         let draft = self.dragging.is_some();
         let coarse = matches!(self.dragging, Some(DragTarget::Furniture(_) | DragTarget::Opening(_) | DragTarget::Obstruction(_)));
-        let inputs = (self.room.clone(), self.groups.clone(), draft);
+        // While the sun is played through the day, its time replaces the room's.
+        let mut shown_room = self.room.clone();
+        if let Some(h) = self.sun_play {
+            shown_room.sun.hour = h;
+        }
+        let inputs = (shown_room, self.groups.clone(), draft);
         if self.last_inputs.as_ref() == Some(&inputs) {
             return;
         }
-        let room = &self.room;
+        let room = &inputs.0;
         let outline = match crate::room::outline(room) {
             Ok(o) => {
                 self.outline_error = None;
@@ -955,12 +1016,20 @@ impl RGLightApp {
         self.floor_area = geometry::signed_area(&outline).abs();
         let started = std::time::Instant::now();
         let mf = room.maintenance_factor;
-        self.result = None;
-        self.surfaces = None;
-        if !draft {
-            self.more = None;
+        // Only the time of day changed (the sun being played): the electric light stays.
+        let only_time = self.last_inputs.as_ref().is_some_and(|(r, g, d)| {
+            let mut same = r.clone();
+            same.sun.hour = room.sun.hour;
+            *d == draft && g == &self.groups && same == *room && self.result.is_some()
+        });
+        if !only_time {
+            self.result = None;
+            self.surfaces = None;
+            if !draft {
+                self.more = None;
+            }
+            self.solution = None;
         }
-        self.solution = None;
         let reflectances = if room.interreflections {
             Reflectances { ceiling: room.ceiling_reflectance, walls: room.wall_reflectance, floor: room.floor_reflectance }
         } else {
@@ -1027,7 +1096,23 @@ impl RGLightApp {
                 self.sun_key = None;
             }
         }
-        if let (false, Some(prepared)) = (self.luminaires.is_empty(), &prepared) {
+        // Hours of sun over the day: independent of the time of day and the sky.
+        match &prepared {
+            Some(prepared) if room.sun.enabled && !room.openings.is_empty() => {
+                let day = crate::sunlight::SunInputs { hour: 0.0, sky: Default::default(), ..room.sun.clone() };
+                let key = (scene.clone(), day, [room.workplane, margin, spacing]);
+                if self.sun_hours.is_none() || self.sun_hours_key.as_ref() != Some(&key) {
+                    let daylight = calc::daylight::Daylight::new(&scene, room.daylight.to_calc());
+                    self.sun_hours = Some(crate::sunlight::SunHours::new(daylight, prepared, &self.grid, &room.sun));
+                    self.sun_hours_key = Some(key);
+                }
+            }
+            _ => {
+                self.sun_hours = None;
+                self.sun_hours_key = None;
+            }
+        }
+        if !only_time && let (false, Some(prepared)) = (self.luminaires.is_empty(), &prepared) {
             let sol = Arc::new(radiosity::solve_prepared(prepared, &self.luminaires, 1e-4));
             let direct = compute_grid_direct(&self.luminaires, &self.grid, mf, &sol);
             self.direct_avg = direct.stats.avg;
@@ -1121,6 +1206,7 @@ impl RGLightApp {
         match self.layer {
             Layer::DaylightFactor if self.daylight.is_some() => Layer::DaylightFactor,
             Layer::Sunlight if self.sun.is_some() => Layer::Sunlight,
+            Layer::SunHours if self.sun_hours.is_some() => Layer::SunHours,
             _ => Layer::Electric,
         }
     }
@@ -1557,6 +1643,17 @@ impl RGLightApp {
                     self.layer = Layer::Sunlight;
                 }
             }
+            if self.room.sun.enabled {
+                self.sun_play_controls(ui);
+            }
+            if let Some(h) = &self.sun_hours {
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("Hours of sun on {}", self.room.sun.date_text())).strong());
+                crate::sunlight::sun_hours_panel(ui, h, &self.room.openings, &self.room.sun);
+                if self.layer != Layer::SunHours && ui.small_button("Show hours of sun").clicked() {
+                    self.layer = Layer::SunHours;
+                }
+            }
         }
 
         ui.separator();
@@ -1697,7 +1794,7 @@ impl eframe::App for RGLightApp {
             egui::ScrollArea::vertical().show(ui, |ui| self.project_panel(ui));
         });
         egui::CentralPanel::default().show(root, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Plan, "Plan");
                 ui.selectable_value(&mut self.tab, Tab::View3d, "3D");
                 ui.selectable_value(&mut self.tab, Tab::Results, "Results");
@@ -1710,6 +1807,9 @@ impl eframe::App for RGLightApp {
                     }
                     if self.sun.is_some() {
                         ui.selectable_value(&mut self.layer, Layer::Sunlight, "Sunlight");
+                    }
+                    if self.sun_hours.is_some() {
+                        ui.selectable_value(&mut self.layer, Layer::SunHours, "Hours of sun");
                     }
                 }
             });

@@ -1,7 +1,11 @@
 //! Sunlight at a chosen place, date and time: the settings the user edits, the panel,
 //! and the results of the calculation.
 
-use calc::daylight::{Moment, MomentSolution, Sky};
+use calc::daylight::{Daylight, Moment, MomentSolution, Sky};
+use calc::radiosity::{Occluders, Prepared};
+use calc::CalcGrid;
+use glam::DVec3;
+use rayon::prelude::*;
 use calc::sun::{self, SkyCondition, SunPosition};
 use calc::GridResult;
 use eframe::egui::{self, RichText};
@@ -92,6 +96,9 @@ pub struct SunInputs {
     /// Direction of north on the plan, clockwise from straight up.
     pub north_deg: f64,
     pub sky: SunSky,
+    /// Sun lower than this is not counted in the hours of sun (degrees). EN 17037 sets a
+    /// minimum altitude that depends on the latitude.
+    pub min_altitude_deg: f64,
 }
 
 impl Default for SunInputs {
@@ -108,6 +115,7 @@ impl Default for SunInputs {
             hour: 12.0,
             north_deg: 0.0,
             sky: SunSky::Clear,
+            min_altitude_deg: 0.0,
         }
     }
 }
@@ -133,6 +141,28 @@ impl SunInputs {
             sky: if self.sky == SunSky::Overcast { Sky::CieOvercast } else { Sky::Uniform },
             ground_reflectance,
         }
+    }
+
+    /// The sun through the chosen day, every 5 minutes, for the hours of sun.
+    pub fn day_steps(&self) -> Vec<(glam::DVec3, f64)> {
+        sun::day_steps(
+            self.latitude,
+            self.longitude,
+            self.year,
+            self.month,
+            self.day,
+            self.utc_offset,
+            self.north_deg,
+            SUN_HOURS_STEP_MIN,
+            self.min_altitude_deg,
+        )
+    }
+
+    /// Whether the date is in the period EN 17037 assesses exposure to sunlight in:
+    /// 1 February to 21 March, or 1 August to 21 September south of the equator.
+    pub fn in_exposure_period(&self) -> bool {
+        let (m0, m1) = if self.latitude >= 0.0 { (2, 3) } else { (8, 9) };
+        self.month == m0 || (self.month == m1 && self.day <= 21)
     }
 
     pub fn date_text(&self) -> String {
@@ -171,6 +201,55 @@ fn days_in_month(year: i32, month: u32) -> u32 {
     }
 }
 
+/// Step of the hours-of-sun count (minutes).
+pub const SUN_HOURS_STEP_MIN: f64 = 5.0;
+
+/// EN 17037 exposure to sunlight: hours of sun at a window's reference point on the
+/// chosen day for the minimum, medium and high levels. Entered from memory: check them.
+pub const EXPOSURE_TARGETS: [(&str, f64); 3] = [("minimum", 1.5), ("medium", 3.0), ("high", 4.0)];
+
+/// Hours of direct sun over the chosen day.
+pub struct SunHours {
+    /// Hours of sun on the workplane grid.
+    pub grid: GridResult,
+    /// Hours of sun on each surface patch of the room (in the order of the prepared patches).
+    pub patches: Vec<f64>,
+    /// Each window's hours of sun at its EN 17037 reference point, by opening index.
+    pub windows: Vec<(usize, f64)>,
+    /// Hours with the sun above the minimum altitude (outdoors, unobstructed).
+    pub day_hours: f64,
+    daylight: Daylight,
+    steps: Vec<(DVec3, f64)>,
+    occluders: Option<Occluders>,
+}
+
+impl SunHours {
+    pub fn new(daylight: Daylight, prepared: &Prepared, grid: &CalcGrid, s: &SunInputs) -> Self {
+        let steps = s.day_steps();
+        let occluders = prepared.occluders().cloned();
+        let occ = occluders.as_ref();
+        let grid_result = calc::daylight::compute_sun_hours_grid(grid, &daylight, occ, &steps);
+        let patches = prepared
+            .patches
+            .par_iter()
+            .map(|p| if matches!(p.surface, calc::radiosity::Surface::Opening(_)) { 0.0 } else { daylight.sun_hours_at(p.centre + p.normal * 1e-6, p.normal, &steps, occ) })
+            .collect();
+        let windows = daylight.window_reference_points().into_iter().map(|(k, p, n)| (k, daylight.sun_hours_at(p, n, &steps, occ))).collect();
+        let day_hours = steps.iter().fold(0.0, |sum, x| sum + x.1);
+        Self { grid: grid_result, patches, windows, day_hours, daylight, steps, occluders }
+    }
+
+    /// Hours of sun at a point on a surface facing `normal`.
+    pub fn at(&self, point: DVec3, normal: DVec3) -> f64 {
+        self.daylight.sun_hours_at(point, normal, &self.steps, self.occluders.as_ref())
+    }
+
+    /// The best window's hours: EN 17037 asks that at least one window reaches the target.
+    pub fn best_window(&self) -> Option<f64> {
+        self.windows.iter().map(|w| w.1).reduce(f64::max)
+    }
+}
+
 /// Sunlight results at the chosen moment.
 pub struct SunResults {
     pub solution: Arc<MomentSolution>,
@@ -189,6 +268,45 @@ impl SunResults {
         let max_sun = v.iter().copied().fold(0.0, f64::max);
         Self { solution, grid, sunlit, max_sun, position }
     }
+}
+
+/// The hours-of-sun results under the sunlight settings: the workplane, each window's
+/// reference point and the EN 17037 exposure to sunlight.
+pub fn sun_hours_panel(ui: &mut egui::Ui, h: &SunHours, openings: &[crate::openings::OpeningItem], s: &SunInputs) {
+    let st = &h.grid.stats;
+    egui::Grid::new("sun_hours").num_columns(2).striped(true).show(ui, |ui| {
+        let mut row = |k: &str, v: String| {
+            ui.label(k);
+            ui.label(RichText::new(v).monospace());
+            ui.end_row();
+        };
+        row("Sun above the horizon", format!("{:.1} h", h.day_hours));
+        row("Workplane average", format!("{:.1} h", st.avg));
+        row("Workplane maximum", format!("{:.1} h", st.max));
+        for &(k, hours) in &h.windows {
+            row(&format!("{} (reference point)", window_name(openings, k)), format!("{hours:.1} h"));
+        }
+    });
+    let Some(best) = h.best_window() else {
+        ui.label(RichText::new("No windows: EN 17037 exposure to sunlight is assessed at windows.").weak().small());
+        return;
+    };
+    let level = EXPOSURE_TARGETS.iter().rev().find(|t| best + 1e-9 >= t.1).map(|t| t.0);
+    let text = match level {
+        Some(l) => format!("EN 17037 exposure to sunlight: {l} ({best:.1} h at the best window)"),
+        None => format!("EN 17037 exposure to sunlight: not met ({best:.1} h; the minimum is 1.5 h)"),
+    };
+    let colour = if level.is_some() { egui::Color32::from_rgb(40, 140, 60) } else { egui::Color32::from_rgb(190, 60, 40) };
+    ui.label(RichText::new(text).color(colour));
+    if !s.in_exposure_period() {
+        let period = if s.latitude >= 0.0 { "1 February to 21 March" } else { "1 August to 21 September" };
+        ui.label(RichText::new(format!("EN 17037 uses a day from {period}: choose one for the check.")).weak().small());
+    }
+}
+
+/// A window as the openings list names it ("Window 2").
+pub fn window_name(openings: &[crate::openings::OpeningItem], k: usize) -> String {
+    format!("{} {}", openings.get(k).map_or("Window", |o| o.name.as_str()), k + 1)
 }
 
 /// The sun settings in the project panel.
@@ -271,6 +389,12 @@ pub fn sun_panel(ui: &mut egui::Ui, s: &mut SunInputs) {
             ui.label(RichText::new("clockwise from plan up").weak().small());
         });
         ui.end_row();
+        ui.label("Ignore sun below");
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut s.min_altitude_deg).range(0.0..=45.0).speed(0.1).suffix("°").max_decimals(1));
+            ui.label(RichText::new("for the hours of sun; EN 17037 gives a value for your latitude").weak().small());
+        });
+        ui.end_row();
         ui.label("Sky");
         egui::ComboBox::from_id_salt("sun_sky").selected_text(s.sky.name()).show_ui(ui, |ui| {
             for k in SunSky::ALL {
@@ -324,6 +448,19 @@ mod tests {
         let d = m.sun.unwrap();
         assert!(d.y > 0.8 && d.z > 0.5, "{d:?}");
         assert!(m.direct_normal > 50_000.0);
+    }
+
+    #[test]
+    fn exposure_period_follows_the_hemisphere() {
+        let mut s = SunInputs { latitude: 51.5, month: 3, day: 21, ..Default::default() };
+        assert!(s.in_exposure_period());
+        s.day = 22;
+        assert!(!s.in_exposure_period());
+        s.latitude = -33.9;
+        assert!(!s.in_exposure_period());
+        s.month = 8;
+        s.day = 15;
+        assert!(s.in_exposure_period());
     }
 
     #[test]

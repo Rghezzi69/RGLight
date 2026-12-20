@@ -133,6 +133,7 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
         Layer::Electric => app.result.as_ref(),
         Layer::DaylightFactor => app.daylight.as_ref().map(|d| &d.grid),
         Layer::Sunlight => app.sun.as_ref().map(|s| &s.grid),
+        Layer::SunHours => app.sun_hours.as_ref().map(|s| &s.grid),
     };
     let (unit, decimals) = (layer.unit(), layer.decimals());
     let max_lux = shown.map_or(0.0, |r| r.stats.max).max(1e-9);

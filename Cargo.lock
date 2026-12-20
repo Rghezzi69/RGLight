@@ -2679,6 +2679,7 @@ dependencies = [
  "krilla",
  "photometry",
  "png",
+ "rayon",
  "rfd",
  "serde",
  "serde_json",
