@@ -9,6 +9,8 @@ Notable changes to RGLight, newest first. Dates are when the version was release
 - The plan view zooms with the mouse wheel and pans with the middle button.
 - Sunlight: choose a place, date, time, plan orientation and sky, and see the sun's light
   through windows and rooflights in lux on the plan, in 3D and in the PDF report.
+- Floor plans: "Find windows" adds the windows drawn along the room's walls, and the
+  drawing is shown on the floor in 3D and on the plan pages of the PDF report.
 
 ## [0.1.0] - 2026-12-20
 

@@ -97,6 +97,8 @@ pub struct Path {
     pub closed: bool,
     /// Drawing units, world coordinates. A closed path does not repeat its first point.
     pub points: Vec<Point>,
+    /// Index into [`Drawing::blocks`]: the blocks this path was drawn from, if any.
+    pub block: Option<usize>,
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -104,6 +106,8 @@ pub struct Drawing {
     pub layers: Vec<Layer>,
     pub paths: Vec<Path>,
     pub units: Units,
+    /// Block chains paths came from, outermost first, joined by "/" (such as "FLOOR/WINDOW-1200").
+    pub blocks: Vec<String>,
     /// What was left out or could not be read; the rest of the drawing is still usable.
     pub warnings: Vec<String>,
 }
@@ -269,6 +273,10 @@ struct Reader<'a> {
     /// Blocks already reported as missing or self-containing.
     missing: HashSet<String>,
     warnings: Vec<String>,
+    /// Names of the blocks being drawn, outermost first.
+    chain: Vec<String>,
+    blocks_used: Vec<String>,
+    block_index: HashMap<String, usize>,
 }
 
 impl<'a> Reader<'a> {
@@ -324,7 +332,7 @@ impl<'a> Reader<'a> {
         if self.paths.is_empty() {
             return Err("the DXF file has no lines, polylines, arcs or circles in model space".into());
         }
-        Ok(Drawing { layers: self.layers, paths: self.paths, units: self.units, warnings: self.warnings })
+        Ok(Drawing { layers: self.layers, paths: self.paths, units: self.units, blocks: self.blocks_used, warnings: self.warnings })
     }
 
     fn header(&mut self, pairs: &[Pair]) {
@@ -363,7 +371,16 @@ impl<'a> Reader<'a> {
         }
         let points: Vec<Point> = points.into_iter().map(|p| xf.apply(p)).collect();
         self.points += points.len();
-        self.paths.push(Path { layer, closed: closed && points.len() > 2, points });
+        let block = (!self.chain.is_empty()).then(|| {
+            let key = self.chain.join("/");
+            if let Some(&k) = self.block_index.get(&key) {
+                return k;
+            }
+            self.blocks_used.push(key.clone());
+            self.block_index.insert(key, self.blocks_used.len() - 1);
+            self.blocks_used.len() - 1
+        });
+        self.paths.push(Path { layer, closed: closed && points.len() > 2, points, block });
     }
 
     fn skip(&mut self, kind: &str) {
@@ -489,6 +506,7 @@ impl<'a> Reader<'a> {
                 let (cols, rows) = (int(p, 70).unwrap_or(1).max(1), int(p, 71).unwrap_or(1).max(1));
                 let (dc, dr) = (real(p, 44).unwrap_or(0.0), real(p, 45).unwrap_or(0.0));
                 let base = Affine::translate(-block.base[0], -block.base[1]);
+                self.chain.push(name.to_string());
                 for row in 0..rows.min(1000) {
                     for col in 0..cols.min(1000) {
                         let place = xf
@@ -503,6 +521,7 @@ impl<'a> Reader<'a> {
                         }
                     }
                 }
+                self.chain.pop();
                 self.blocks.insert(name.to_string(), block);
             }
             "TEXT" | "MTEXT" | "ATTRIB" | "ATTDEF" => self.skip("texts"),
@@ -752,6 +771,9 @@ mod tests {
         assert!(close(p[1].points[0], [0.0, 20.0]) && close(p[2].points[0], [5.0, 20.0]));
         assert!(close(p[3].points[0], [0.0, 30.0]));
         assert_eq!(d.layers[p[3].layer].name, "Inner");
+        // Each path remembers the blocks it came from, outermost first.
+        let chain = |k: usize| p[k].block.map(|b| d.blocks[b].as_str());
+        assert_eq!((chain(0), chain(2), chain(3)), (Some("Desk"), Some("Desk"), Some("Pair/Desk")));
         assert!(d.warnings.iter().any(|w| w.contains("Missing")));
         assert!(d.warnings.iter().any(|w| w.contains("Loop") || w.contains("nested")));
     }

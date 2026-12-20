@@ -802,6 +802,37 @@ impl RGLightApp {
         Some((sol.direct_at(point, normal), reflected))
     }
 
+    /// Add a window for each window drawn along the room's walls in the floor plan,
+    /// skipping any that overlap a window already there.
+    pub fn find_windows_in_plan(&mut self) {
+        let Some(u) = &self.room.underlay else { return };
+        let found = u.find_windows(&self.outline);
+        let mut added = 0;
+        let mut skipped = 0;
+        for (wall, s0, s1) in found {
+            let overlaps = self.room.openings.iter().any(|o| {
+                o.kind == crate::openings::OpeningKind::Window && o.wall == wall && o.offset < s1 - 1e-3 && o.offset + o.width > s0 + 1e-3
+            });
+            if overlaps {
+                skipped += 1;
+                continue;
+            }
+            let mut w = crate::openings::OpeningItem::window(wall, s0);
+            w.width = s1 - s0;
+            self.room.openings.push(w);
+            added += 1;
+        }
+        let msg = match (added, skipped) {
+            (0, 0) => "No windows found along the room's walls. Windows are recognised by a layer or block named like WINDOW, WIN… or GLAZ… \
+                       (or FENSTER, FENÊTRE, VENTANA…), drawn within 0.6 m of a wall; check that their layer is shown."
+                .to_string(),
+            (0, s) => format!("The {s} window(s) in the plan are already in the room."),
+            (a, 0) => format!("Added {a} window(s) from the floor plan. A plan has no heights: set each window's sill and height."),
+            (a, s) => format!("Added {a} window(s) from the floor plan ({s} already there). A plan has no heights: set each window's sill and height."),
+        };
+        self.log.push((added > 0 || skipped > 0, msg));
+    }
+
     /// Sunlight at a point (lx): (direct sun, sky and ground, reflected).
     pub fn sunlight_at(&self, point: DVec3, normal: DVec3) -> Option<(f64, f64, f64)> {
         let sol = &self.sun.as_ref()?.solution;
@@ -1128,6 +1159,7 @@ impl RGLightApp {
                 self.plan_tool = PlanTool::Trace;
                 self.trace.clear();
             }
+            crate::underlay::PanelAction::FindWindows => self.find_windows_in_plan(),
             crate::underlay::PanelAction::None => {}
         }
         if self.room.underlay.is_none() && self.plan_tool == PlanTool::Trace {

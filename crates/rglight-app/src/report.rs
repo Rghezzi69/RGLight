@@ -567,6 +567,21 @@ fn plan_page(r: &mut Report, app: &RGLightApp, layer: Layer) {
             }
         }
     }
+    // The CAD floor plan over the colours, cut to the plan box.
+    if let Some(u) = app.room.underlay.as_ref().filter(|u| u.show) {
+        let world = |x: f32, y: f32| DVec2::new(min.x + ((x - ox) / s) as f64, min.y + ((oy + ph - y) / s) as f64);
+        let view = (world(box_x, box_y + box_h), world(box_x + box_w, box_y));
+        let clip = (box_x, box_y, box_x + box_w, box_y + box_h);
+        for (closed, pts) in u.paths_in(view) {
+            let mut page: Vec<(f32, f32)> = pts.iter().map(|&p| to(p)).collect();
+            if closed && let Some(&first) = page.first() {
+                page.push(first);
+            }
+            for piece in clip_polyline(&page, clip) {
+                r.path(piece, false, None, Some((UNDERLAY, 0.4, false)));
+            }
+        }
+    }
     for f in &app.room.furniture {
         r.path(poly(&f.to_calc().footprint()), true, Some(Rgb(150, 140, 130)), Some((Rgb(60, 60, 60), 0.6, false)));
     }
@@ -612,9 +627,15 @@ fn plan_page(r: &mut Report, app: &RGLightApp, layer: Layer) {
             }
         }
     }
-    // Overall dimensions.
-    r.text(ox + pw / 2.0 - 15.0, oy + ph + 14.0, 8.0, &format!("{:.2} m", span.x), GREY);
-    r.text(ox - 42.0, oy + ph / 2.0, 8.0, &format!("{:.2} m", span.y), GREY);
+    // Overall dimensions, on white so floor-plan lines behind them do not cross the text.
+    for (x, y, t) in [
+        (ox + pw / 2.0 - 15.0, oy + ph + 18.0, format!("{:.2} m", span.x)),
+        (ox - 42.0, oy + ph / 2.0, format!("{:.2} m", span.y)),
+    ] {
+        let w = r.m.width(&t, 8.0);
+        r.path(vec![(x - 2.0, y - 8.0), (x + w + 2.0, y - 8.0), (x + w + 2.0, y + 2.5), (x - 2.0, y + 2.5)], true, Some(Rgb(255, 255, 255)), None);
+        r.text(x, y, 8.0, &t, GREY);
+    }
     // Legend.
     if shown.is_some() {
         let (lx, ly, lh) = (W - MARGIN - 40.0, box_y, box_h);
@@ -707,6 +728,45 @@ fn daylight_results(r: &mut Report, app: &RGLightApp) {
         &[col("Requirement", 250.0, Align::Left), col("Required", 75.0, Align::Right), col("Achieved", 75.0, Align::Right), col("Result", 70.0, Align::Right)],
         &rows,
     );
+}
+
+/// Colour of CAD floor-plan lines in the report.
+const UNDERLAY: Rgb = Rgb(95, 95, 95);
+
+/// The parts of a polyline inside the rectangle (x0, y0, x1, y1), each as its own polyline.
+fn clip_polyline(pts: &[(f32, f32)], (x0, y0, x1, y1): (f32, f32, f32, f32)) -> Vec<Vec<(f32, f32)>> {
+    let mut out: Vec<Vec<(f32, f32)>> = Vec::new();
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        // Liang–Barsky: keep the part of a→b with every edge's inequality met.
+        let (mut t0, mut t1) = (0.0f32, 1.0f32);
+        let mut inside = true;
+        for (p, q) in [(-dx, a.0 - x0), (dx, x1 - a.0), (-dy, a.1 - y0), (dy, y1 - a.1)] {
+            if p == 0.0 {
+                if q < 0.0 {
+                    inside = false;
+                }
+            } else {
+                let t = q / p;
+                if p < 0.0 {
+                    t0 = t0.max(t);
+                } else {
+                    t1 = t1.min(t);
+                }
+            }
+        }
+        if !inside || t0 > t1 {
+            continue;
+        }
+        let (c, d) = ((a.0 + dx * t0, a.1 + dy * t0), (a.0 + dx * t1, a.1 + dy * t1));
+        match out.last_mut() {
+            // Join onto the previous piece when this segment carries on from it.
+            Some(last) if t0 == 0.0 && last.last() == Some(&c) => last.push(d),
+            _ => out.push(vec![c, d]),
+        }
+    }
+    out
 }
 
 /// Sunlight statistics, below the sunlight plan.
@@ -1021,6 +1081,54 @@ mod tests {
     }
 
     #[test]
+    fn plan_page_draws_the_floor_plan_inside_the_plan_box() {
+        let mut app = sample_app();
+        // A drawing much bigger than the 8 × 6 m room: a 40 m line across it and a closed box.
+        let text = [
+            "0", "SECTION", "2", "HEADER", "9", "", "70", "6", "0", "ENDSEC",
+            "0", "SECTION", "2", "ENTITIES",
+            "0", "LINE", "8", "A", "10", "-20", "20", "3", "11", "20", "21", "3",
+            "0", "LWPOLYLINE", "8", "A", "70", "1", "10", "1", "20", "1", "10", "2", "20", "1", "10", "2", "20", "2",
+            "0", "ENDSEC", "0", "EOF",
+        ]
+        .join("\n");
+        let d = cad::read_dxf(text.as_bytes()).unwrap();
+        let (mut u, _) = crate::underlay::Underlay::from_drawing("plan.dxf".into(), &d);
+        // Put the drawing back at its own coordinates: its lower-left corner is (−20, 1).
+        u.offset = [-20.0, 1.0];
+        app.room.underlay = Some(u);
+        let r = layout(&app, "Test project", "2026-12-20");
+        let lines: Vec<&Vec<(f32, f32)>> = r
+            .pages
+            .iter()
+            .flatten()
+            .filter_map(|op| match op {
+                Op::Path { pts, stroke: Some((c, _, _)), .. } if *c == UNDERLAY => Some(pts),
+                _ => None,
+            })
+            .collect();
+        // The long line (cut at the box) and the triangle, closed by repeating its start.
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let box_x = (MARGIN + 20.0, W - MARGIN - 70.0);
+        assert!(lines.iter().flat_map(|l| l.iter()).all(|p| p.0 >= box_x.0 - 1e-3 && p.0 <= box_x.1 + 1e-3), "{lines:?}");
+        assert_eq!(lines[1].len(), 4, "{lines:?}");
+        assert_eq!(lines[1][0], lines[1][3]);
+    }
+
+    #[test]
+    fn floor_plan_lines_are_cut_to_the_plan_box() {
+        let b = (0.0, 0.0, 10.0, 10.0);
+        // Inside: one piece, unchanged.
+        assert_eq!(clip_polyline(&[(1.0, 1.0), (5.0, 1.0), (5.0, 5.0)], b), vec![vec![(1.0, 1.0), (5.0, 1.0), (5.0, 5.0)]]);
+        // Leaving and coming back: two pieces, cut at the edge.
+        let p = clip_polyline(&[(5.0, 5.0), (15.0, 5.0), (15.0, 8.0), (5.0, 8.0)], b);
+        assert_eq!(p, vec![vec![(5.0, 5.0), (10.0, 5.0)], vec![(10.0, 8.0), (5.0, 8.0)]]);
+        // Wholly outside, and crossing from outside to outside.
+        assert!(clip_polyline(&[(-5.0, -5.0), (-1.0, 20.0)], b).is_empty());
+        assert_eq!(clip_polyline(&[(-5.0, 5.0), (15.0, 5.0)], b), vec![vec![(0.0, 5.0), (10.0, 5.0)]]);
+    }
+
+    #[test]
     fn report_with_sunlight_has_a_sunlight_page() {
         let mut app = sample_app();
         // A north window in Sydney at winter noon lets the sun in.
@@ -1068,6 +1176,27 @@ mod tests {
             assert!(all.iter().any(|t| t.contains(needle)), "missing {needle}");
         }
         assert!(to_pdf(&r, "Test project").unwrap().starts_with(b"%PDF-"));
+    }
+
+    /// Manual check of a room taken from a DXF floor plan, with its windows found:
+    /// `RGLIGHT_REPORT_DXF=plan.dxf RGLIGHT_REPORT_AT=14,3 RGLIGHT_REPORT_OUT=x.pdf cargo test -p rglight-app export_floor_plan -- --ignored`
+    /// (RGLIGHT_REPORT_AT: a point inside the room's outline, in metres from the drawing's lower-left corner).
+    #[test]
+    #[ignore]
+    fn export_floor_plan() {
+        let dxf = std::env::var("RGLIGHT_REPORT_DXF").expect("RGLIGHT_REPORT_DXF");
+        let at: Vec<f64> = std::env::var("RGLIGHT_REPORT_AT").expect("RGLIGHT_REPORT_AT").split(',').map(|v| v.trim().parse().unwrap()).collect();
+        let out = std::env::var("RGLIGHT_REPORT_OUT").expect("RGLIGHT_REPORT_OUT");
+        let ies = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/LP-DL150_downlight.ies");
+        let mut app = RGLightApp::with_files(vec![ies.into(), dxf.into()]);
+        let u = app.room.underlay.clone().expect("floor plan imported");
+        let outline = u.closed_outline_at(DVec2::new(at[0], at[1])).expect("a closed outline at that point");
+        eprintln!("{}", crate::underlay::use_as_room(&mut app.room, &outline).unwrap());
+        app.recalculate_now();
+        app.find_windows_in_plan();
+        eprintln!("{:?}", app.log.last());
+        app.recalculate_now();
+        std::fs::write(out, build(&app, "Floor plan test", &today()).unwrap()).unwrap();
     }
 
     /// Manual check: `RGLIGHT_REPORT_PROJECT=x.rglight RGLIGHT_REPORT_OUT=x.pdf cargo test -p rglight-app export_project -- --ignored`

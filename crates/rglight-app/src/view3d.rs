@@ -10,7 +10,7 @@ use calc::radiosity::{RadiositySolution, Surface};
 use calc::GridResult;
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Rgba, RichText, Sense, Vec2};
 use eframe::egui_wgpu::{wgpu, RenderState};
-use glam::{DVec3, Mat4, Vec3};
+use glam::{DVec2, DVec3, Mat4, Vec3};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +37,8 @@ pub struct View3d {
     pan: Vec3,
     pub shading: Shading,
     pub show_workplane: bool,
+    /// Draw the CAD floor plan on the floor.
+    pub show_underlay: bool,
     gpu: Option<Gpu>,
     /// Screen area of the 3D image in the last frame (for image export).
     last_rect: Rect,
@@ -55,6 +57,7 @@ impl Default for View3d {
             pan: Vec3::ZERO,
             shading: Shading::FalseColour,
             show_workplane: true,
+            show_underlay: true,
             gpu: None,
             last_rect: Rect::NOTHING,
             export_status: Arc::default(),
@@ -332,6 +335,9 @@ fn corner_key(face: usize, p: DVec3) -> (usize, i64, i64, i64) {
     (face, q.x as i64, q.y as i64, q.z as i64)
 }
 
+/// Most floor-plan line segments drawn in 3D (the mesh is rebuilt every frame).
+const MAX_PLAN_SEGMENTS: usize = 150_000;
+
 fn v3(d: DVec3) -> Vec3 {
     d.as_vec3()
 }
@@ -427,6 +433,36 @@ fn build_mesh(app: &RGLightApp, sol: &RadiositySolution, view: &View3d, layer: L
             }
         }
     }
+    // The CAD floor plan as thin strips on the floor, out to twice the room's size around it.
+    if view.show_underlay
+        && let Some(u) = app.room.underlay.as_ref().filter(|u| u.show)
+    {
+        let (lo, hi) = crate::app::bounds(&app.outline);
+        let size = (hi - lo).max_element().max(1.0);
+        let view_box = (lo - DVec2::splat(size), hi + DVec2::splat(size));
+        let half = (size * 0.0006) as f32;
+        let line = Rgba::from_rgb(0.55, 0.55, 0.55);
+        let z = 0.003f32;
+        let mut budget = MAX_PLAN_SEGMENTS;
+        'paths: for (closed, pts) in u.paths_in(view_box) {
+            let n = pts.len();
+            for k in 0..if closed { n } else { n - 1 } {
+                if budget == 0 {
+                    break 'paths;
+                }
+                budget -= 1;
+                let (a, b) = (pts[k].as_vec2(), pts[(k + 1) % n].as_vec2());
+                let d = (b - a).normalize_or_zero();
+                if d == glam::Vec2::ZERO {
+                    continue;
+                }
+                let side = glam::Vec2::new(-d.y, d.x) * half;
+                let (a, b) = (a - d * half, b + d * half);
+                let corners = [a - side, b - side, b + side, a + side].map(|p| p.extend(z));
+                mesh.quad(corners, [line; 4], Vec3::Z, true);
+            }
+        }
+    }
     // Luminaires: small glowing boxes of their luminous size, correctly oriented.
     let glow = Rgba::from_rgb(1.0, 0.97, 0.85);
     for l in &app.luminaires {
@@ -464,13 +500,17 @@ pub fn view_3d(ui: &mut egui::Ui, app: &mut RGLightApp, frame: &eframe::Frame) {
         ui.selectable_value(&mut v.shading, Shading::Brightness, "Brightness");
         ui.separator();
         ui.checkbox(&mut v.show_workplane, "Workplane");
+        if app.room.underlay.is_some() {
+            ui.checkbox(&mut v.show_underlay, "Floor plan");
+        }
         ui.separator();
         if ui.button("Reset view").clicked() {
-            let (shading, show) = (v.shading, v.show_workplane);
+            let (shading, show, plan) = (v.shading, v.show_workplane, v.show_underlay);
             *v = View3d {
                 gpu: v.gpu.take(),
                 shading,
                 show_workplane: show,
+                show_underlay: plan,
                 export_status: v.export_status.clone(),
                 exporting: v.exporting.clone(),
                 ..View3d::default()
