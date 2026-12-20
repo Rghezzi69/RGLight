@@ -835,3 +835,145 @@ fn tc16_sloped_ceilings() {
     let worst = t.finish();
     assert!(worst < 0.01, "worst error {:.3} %", worst * 100.0);
 }
+
+// ------------------------------------------- 17. obstructions outside
+
+/// An axis-aligned block outside, written out independently of the library:
+/// x0–x1, y0–y1, from the ground to `h`.
+#[derive(Clone, Copy)]
+struct Block {
+    x: (f64, f64),
+    y: (f64, f64),
+    h: f64,
+}
+
+impl Block {
+    /// Slab test: entry distance and the normal of the face entered.
+    fn hit(&self, p: DVec3, d: DVec3) -> Option<(f64, DVec3)> {
+        let (mut t0, mut t1, mut n) = (0.0f64, f64::INFINITY, DVec3::ZERO);
+        for (axis, (lo, hi)) in [(0, self.x), (1, self.y), (2, (0.0, self.h))] {
+            if d[axis].abs() < 1e-15 {
+                if p[axis] < lo || p[axis] > hi {
+                    return None;
+                }
+                continue;
+            }
+            let (a, b) = ((lo - p[axis]) / d[axis], (hi - p[axis]) / d[axis]);
+            let (near, far) = (a.min(b), a.max(b));
+            if near > t0 {
+                t0 = near;
+                n = DVec3::ZERO;
+                n[axis] = -d[axis].signum();
+            }
+            t1 = t1.min(far);
+        }
+        (t0 <= t1 && n != DVec3::ZERO).then_some((t0, n))
+    }
+
+    fn obstruction(&self, reflectance: f64) -> daylight::Obstruction {
+        let (x, y) = (self.x, self.y);
+        daylight::Obstruction {
+            footprint: vec![DVec2::new(x.0, y.0), DVec2::new(x.1, y.0), DVec2::new(x.1, y.1), DVec2::new(x.0, y.1)],
+            height: self.h,
+            reflectance,
+        }
+    }
+}
+
+/// Illuminance on an unobstructed vertical plane from the sky, by numerical integration
+/// of 2 ∫ L(α) cos²α dα.
+fn vertical_sky(sky: Sky) -> f64 {
+    let k = 200_000;
+    let da = PI / 2.0 / k as f64;
+    (0..k).map(|i| (i as f64 + 0.5) * da).map(|a| 2.0 * sky_luminance(sky, a.sin()) * a.cos().powi(2) * da).sum()
+}
+
+/// Brute force over the window of the façade room as in TC9, with the block outside:
+/// a ray from the window that meets the block sees a face of luminance ρ_b·E/π, E being
+/// half the sky and half the ground in front of a wall (the whole sky for its roof).
+fn brute_force_obstructed(sky: Sky, g: f64, block: Block, rho: f64, p: DVec3, n: DVec3) -> f64 {
+    let (origin, u, v, nw) = (DVec3::new(1.0, 0.0, 1.0), DVec3::X * 2.0, DVec3::Z * 1.2, DVec3::Y);
+    let k = 1000;
+    let da = u.cross(v).length() / (k * k) as f64;
+    let ground = g * OUTDOOR / PI;
+    let wall = rho * (vertical_sky(sky) + ground * PI / 2.0) / PI;
+    let roof = rho * OUTDOOR / PI;
+    let mut e = 0.0;
+    for i in 0..k {
+        for j in 0..k {
+            let s = origin + u * ((i as f64 + 0.5) / k as f64) + v * ((j as f64 + 0.5) / k as f64);
+            let d = s - p;
+            let d2 = d.length_squared();
+            let dir = d / d2.sqrt();
+            let (cos_r, cos_w) = (dir.dot(n), -dir.dot(nw));
+            if cos_r <= 0.0 || cos_w <= 0.0 {
+                continue;
+            }
+            let l = match block.hit(s, dir) {
+                Some((_, f)) if f.z > 0.5 => roof,
+                Some(_) => wall,
+                None if dir.z >= 0.0 => sky_luminance(sky, dir.z),
+                None => ground,
+            };
+            e += l * cos_r * cos_w / d2 * da;
+        }
+    }
+    e
+}
+
+/// Buildings outside the window of TC9. A long block across the view 8 m away and
+/// 10 m high, and a shorter tall block to one side, under the uniform and CIE overcast
+/// skies, against brute force. With a uniform sky, ground reflectance 1 and a block of
+/// reflectance 1, every face is as bright as the sky, so the block disappears: the
+/// result must equal the unobstructed one. Sun 30° high straight onto the window, with
+/// a block 6 m away and 5 m high: the window is lit only above z = 5 − 6 tan 30°, so
+/// the flux on the floor is Edn·cos 30°·2 m·(2.2 − 5 + 6 tan 30°).
+#[test]
+fn tc17_obstructions_outside() {
+    let g = 0.2;
+    let blocks = [
+        ("long block 8 m away, 10 m high", Block { x: (-50.0, 56.0), y: (-15.0, -8.0), h: 10.0 }),
+        ("block to one side, 15 m high", Block { x: (3.0, 10.0), y: (-12.0, -6.0), h: 15.0 }),
+    ];
+    let points = [
+        (2.0, 1.0, 0.0, DVec3::Z),
+        (2.0, 2.5, 0.0, DVec3::Z),
+        (4.5, 1.5, 0.0, DVec3::Z),
+        (2.0, 1.5, 1.6, -DVec3::Y),
+        (5.0, 0.8, 1.6, -DVec3::Y),
+    ];
+    let mut t = Table::new("TC17 sky + ground + obstruction (%) through the window of TC9");
+    for (name, block) in blocks {
+        let mut scene = facade_scene(1.0, false);
+        scene.obstructions.push(block.obstruction(0.2));
+        for sky in [Sky::Uniform, Sky::CieOvercast] {
+            let d = Daylight::new(&scene, DaylightSettings { sky, ground_reflectance: g });
+            for (x, y, z, n) in points {
+                let p = DVec3::new(x, y, z);
+                let reference = brute_force_obstructed(sky, g, block, 0.2, p, n);
+                t.add(format!("{name}, {sky:?}, ({x}, {y}, {z})"), reference, d.direct_at(p, n, None));
+            }
+        }
+    }
+    // A block as bright as the sky disappears.
+    let mut scene = facade_scene(1.0, false);
+    scene.obstructions.push(blocks[0].1.obstruction(1.0));
+    let settings = DaylightSettings { sky: Sky::Uniform, ground_reflectance: 1.0 };
+    let (with, without) = (Daylight::new(&scene, settings), Daylight::new(&facade_scene(1.0, false), settings));
+    for (x, y, z, n) in points {
+        let p = DVec3::new(x, y, z);
+        t.add(format!("invisible block at ({x}, {y}, {z})"), without.direct_at(p, n, None), with.direct_at(p, n, None));
+    }
+    // The block's shadow on the window.
+    let mut scene = facade_scene(1.0, false);
+    scene.obstructions.push(Block { x: (-50.0, 56.0), y: (-20.0, -6.0), h: 5.0 }.obstruction(0.2));
+    let d = Daylight::new(&scene, DaylightSettings::default());
+    let s = sun_vector(30.0, 180.0);
+    let alt = 30f64.to_radians();
+    let lit = 2.2 - (5.0 - 6.0 * alt.tan());
+    t.add("sun 30°: flux on the floor past the block", alt.cos() * 2.0 * lit, floor_integral(5.0, |p| d.sun_at(p, DVec3::Z, s, None)));
+    t.add("sun 30°: floor point in the block's shadow", 0.0, d.sun_at(DVec3::new(2.0, 1.2 / alt.tan(), 0.0), DVec3::Z, s, None));
+    t.add("sun 30°: floor point in the sun", alt.sin(), d.sun_at(DVec3::new(2.0, 2.0 / alt.tan(), 0.0), DVec3::Z, s, None));
+    let worst = t.finish();
+    assert!(worst < 1e-2, "worst error {:.3} %", worst * 100.0);
+}

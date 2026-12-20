@@ -186,6 +186,13 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
     let furniture_at = |app: &RGLightApp, p: DVec2| {
         app.room.furniture.iter().rposition(|f| geometry::contains(&f.to_calc().footprint(), p))
     };
+    // Buildings outside, picked anywhere on their footprint outside the room.
+    let obstruction_at = |app: &RGLightApp, p: DVec2| {
+        if geometry::contains(&app.outline, p) {
+            return None;
+        }
+        app.room.obstructions.iter().rposition(|o| geometry::contains(&o.footprint(), p))
+    };
     // An area is picked by its outline (within 6 px), so the desks inside stay draggable.
     let area_edge_at = |app: &RGLightApp, pos: Pos2| {
         app.room.areas.iter().rposition(|a| {
@@ -311,6 +318,11 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
                         app.open_furniture = Some(k);
                         Some(DragTarget::Furniture(k))
                     }
+                    None if obstruction_at(app, to_world(pos)).is_some() => {
+                        let k = obstruction_at(app, to_world(pos)).unwrap_or_default();
+                        app.open_obstruction = Some(k);
+                        Some(DragTarget::Obstruction(k))
+                    }
                     None => {
                         // Empty floor: drag a box to select luminaires.
                         if app.plan_tool == PlanTool::Select {
@@ -358,6 +370,12 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
                 if let Some(a) = app.room.areas.get_mut(k) {
                     a.x += dx;
                     a.y += dy;
+                }
+            }
+            DragTarget::Obstruction(k) => {
+                if let Some(o) = app.room.obstructions.get_mut(k) {
+                    o.x += dx;
+                    o.y += dy;
                 }
             }
             DragTarget::Opening(k) => {
@@ -476,6 +494,8 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
             app.open_area = Some(k);
         } else if let Some(k) = furniture_at(app, w) {
             app.open_furniture = Some(k);
+        } else if let Some(k) = obstruction_at(app, w) {
+            app.open_obstruction = Some(k);
         } else if let Some(k) = app.room.areas.iter().rposition(|a| a.plane == Plane::Horizontal && a.contains(w)) {
             app.open_area = Some(k);
         }
@@ -504,10 +524,16 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
     } else {
         None
     };
+    let hovered_obstruction = if app.dragging.is_none() && hovered_item.is_none() && hovered_area.is_none() && hovered_opening.is_none() {
+        resp.hover_pos().map(to_world).and_then(|p| obstruction_at(app, p))
+    } else {
+        None
+    };
     if app.plan_tool == PlanTool::Area && resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
     } else if hovered_luminaire.is_some_and(|k| app.luminaire_source[k].1.is_some())
         || hovered_item.is_some()
+        || hovered_obstruction.is_some()
         || hovered_area.is_some()
         || hovered_opening.is_some()
     {
@@ -516,6 +542,16 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
         ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
     }
     let text = ui.visuals().text_color();
+    // Buildings outside: grey blocks labelled with their height.
+    for (k, o) in app.room.obstructions.iter().enumerate() {
+        let pts = screen_poly(&o.footprint());
+        let active = app.dragging == Some(DragTarget::Obstruction(k)) || hovered_obstruction == Some(k);
+        let fill = Color32::from_rgba_unmultiplied(120, 120, 130, if active { 170 } else { 110 });
+        let stroke = Stroke::new(if active { 2.0 } else { 1.2 }, Color32::from_gray(60));
+        painter.add(Shape::convex_polygon(pts, fill, stroke));
+        let c = to_screen(o.x, o.y);
+        painter.text(c, Align2::CENTER_CENTER, format!("{} · {:.1} m", o.name, o.height), FontId::proportional(11.0), Color32::WHITE);
+    }
     for (k, item) in app.room.furniture.iter().enumerate() {
         let pts = screen_poly(&item.to_calc().footprint());
         let active = app.dragging == Some(DragTarget::Furniture(k)) || hovered_item == Some(k);

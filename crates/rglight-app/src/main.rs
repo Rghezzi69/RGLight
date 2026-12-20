@@ -5,6 +5,7 @@ mod app;
 mod areas;
 mod groups;
 mod history;
+mod obstructions;
 mod openings;
 mod plan;
 mod polar;

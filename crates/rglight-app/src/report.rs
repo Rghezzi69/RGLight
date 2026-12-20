@@ -618,6 +618,32 @@ fn project_data(r: &mut Report, app: &RGLightApp) {
         );
     }
 
+    if !room.obstructions.is_empty() {
+        r.subheading("Outside obstructions");
+        let rows: Vec<Vec<Cell>> = room
+            .obstructions
+            .iter()
+            .enumerate()
+            .map(|(k, o)| {
+                vec![
+                    cell(format!("{} {}", o.name, k + 1)),
+                    cell(format!("({:.1}, {:.1}) m, {:.0}°", o.x, o.y, o.rotation_deg)),
+                    cell(format!("{:.1} × {:.1} m, {:.1} m high", o.length, o.depth, o.height)),
+                    cell(format!("{:.0} %", o.reflectance * 100.0)),
+                ]
+            })
+            .collect();
+        r.table(
+            &[
+                col("Obstruction", 90.0, Align::Left),
+                col("Centre, rotation", 140.0, Align::Left),
+                col("Size", 175.0, Align::Left),
+                col("Reflectance", 90.0, Align::Right),
+            ],
+            &rows,
+        );
+    }
+
     r.subheading("Luminaire schedule");
     let mut rows = Vec::new();
     let mut total_w = 0.0;
@@ -1148,7 +1174,9 @@ fn notes(r: &mut Report, reflected: (bool, bool), daylight: bool, sun: bool) {
              outdoors under the same overcast sky, without sunlight. It adds light from the sky seen through the openings, \
              light from the ground outside (a diffuse plane lit by the sky), and light reflected inside the room.",
             "Light through a window with a reveal, or a rooflight with a well, has to pass both the inner and the outer face \
-             of the opening; the reveal itself does not reflect light. There are no outside obstructions. Clear glass \
+             of the opening; the reveal itself does not reflect light. Buildings outside, when given, hide the sky and the sun; \
+             their faces are diffuse, lit by the half of the sky and ground in front of them and by the sun, and do not \
+             shade the ground or each other. Clear glass \
              transmits less at oblique angles (Fresnel equations); frame and dirt allowances multiply the transmittance.",
             "The EN 17037 targets in RGLight were entered by hand, and the site median external diffuse illuminance is \
              an input: check both against the standard before relying on this report.",
@@ -1465,6 +1493,27 @@ mod tests {
         app.recalculate_now();
         let without = app.daylight.as_ref().unwrap().grid.stats.avg;
         assert!(with < without, "a reveal lets in less daylight: {with} vs {without}");
+    }
+
+    #[test]
+    fn a_building_outside_takes_daylight_away() {
+        let mut app = sample_app();
+        app.room.openings.push(crate::openings::OpeningItem::window(0, 2.0));
+        app.recalculate_now();
+        let open = app.daylight.as_ref().unwrap().grid.stats.avg;
+        let building = crate::obstructions::ObstructionItem::facing_wall(&app.outline, 0);
+        assert!(!building.overlaps(&app.outline));
+        app.room.obstructions.push(building);
+        app.recalculate_now();
+        let blocked = app.daylight.as_ref().unwrap().grid.stats.avg;
+        assert!(blocked < open * 0.9, "a building 8 m away, 10 m high, takes light away: {blocked} vs {open}");
+        // Saved and opened again, it is the same.
+        let json = serde_json::to_string(&app.room).unwrap();
+        let back: crate::app::Room = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.obstructions, app.room.obstructions);
+        // In the report.
+        let all = texts(&layout(&app, "Site", "2026-12-20"));
+        assert!(all.iter().any(|t| t.contains("20.0 × 10.0 m, 10.0 m high")));
     }
 
     #[test]

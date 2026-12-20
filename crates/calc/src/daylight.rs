@@ -9,7 +9,8 @@
 //! The DF is the sum of three parts:
 //! - the sky component: light from the sky seen through an opening;
 //! - the externally reflected component: light from the ground outside, a
-//!   diffuse plane lit by the whole unobstructed sky (no outside buildings);
+//!   diffuse plane lit by the whole unobstructed sky, and from the faces of
+//!   buildings outside ([`Obstruction`]);
 //! - the internally reflected component: that light after reflection in the
 //!   room, found with the same radiosity solution as electric light.
 //!
@@ -25,6 +26,15 @@
 //! inner one as a smaller rectangle with the same sides, so the part of the
 //! opening through which the point sees outside is found exactly. Reveals
 //! block light but do not reflect it.
+//!
+//! Obstructions outside are convex blocks standing on the ground. A ray from an
+//! opening that meets one sees its face instead of the sky or the ground. A face
+//! is diffuse, with luminance ρ·E/π, E being the illuminance on it from the half
+//! of the unobstructed sky and ground in front of it (the whole sky for a roof),
+//! plus the sun when it shines on the face. Obstructions block the sun. Where the
+//! edge of an obstruction crosses a cell of an opening, the cell is split until
+//! each piece sees one thing. The ground is lit by the whole sky (obstructions do
+//! not shade it), and obstructions do not reflect light onto each other.
 //!
 //! Skies: the CIE standard overcast sky, L(γ) = Lz (1 + 2 sin γ) / 3
 //! (CIE S 011 / ISO 15469 type 1), and the uniform sky (CIE type 0).
@@ -66,6 +76,72 @@ impl Sky {
             // E_h = 7π Lz / 9 for the CIE overcast sky.
             Sky::CieOvercast => OUTDOOR * 9.0 / (7.0 * PI) * (1.0 + 2.0 * sin_alt.clamp(0.0, 1.0)) / 3.0,
         }
+    }
+
+    /// Illuminance on an unobstructed vertical plane from the sky alone (lx, with
+    /// [`OUTDOOR`] horizontal): 2 ∫ L(α) cos²α dα over altitude α.
+    pub fn vertical_illuminance(self) -> f64 {
+        match self {
+            Sky::Uniform => OUTDOOR / 2.0,
+            // L = C (1 + 2 sin α)/3 with C = 9·OUTDOOR/(7π): 2C/3 · (π/4 + 2/3).
+            Sky::CieOvercast => OUTDOOR * (6.0 / 28.0 + 4.0 / (7.0 * PI)),
+        }
+    }
+}
+
+/// A building or wall outside the room: a convex footprint standing on the ground
+/// (z = 0, the floor's level) up to `height`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Obstruction {
+    /// Footprint corners in plan (m), convex, in either order.
+    pub footprint: Vec<DVec2>,
+    pub height: f64,
+    /// Diffuse reflectance of its faces.
+    pub reflectance: f64,
+}
+
+impl Obstruction {
+    /// Distance along the unit direction `d` from `p` to where the ray enters the block,
+    /// and the outward normal of the face it enters. None when it misses, or starts inside.
+    pub fn hit(&self, p: DVec3, d: DVec3) -> Option<(f64, DVec3)> {
+        let n = self.footprint.len();
+        if n < 3 || self.height <= 0.0 {
+            return None;
+        }
+        let ccw = geometry::signed_area(&self.footprint) > 0.0;
+        let (mut t0, mut t1, mut entered) = (0.0f64, f64::INFINITY, DVec3::ZERO);
+        // Planes through q with outward normal m: inside where (x − q)·m ≤ 0.
+        let mut clip = |q: DVec3, m: DVec3| -> bool {
+            let (a, b) = ((p - q).dot(m), d.dot(m));
+            if b.abs() < 1e-15 {
+                return a <= 0.0;
+            }
+            let t = -a / b;
+            if b < 0.0 {
+                if t > t0 {
+                    t0 = t;
+                    entered = m;
+                }
+            } else if t < t1 {
+                t1 = t;
+            }
+            true
+        };
+        if !clip(DVec3::Z * self.height, DVec3::Z) || !clip(DVec3::ZERO, -DVec3::Z) {
+            return None;
+        }
+        for k in 0..n {
+            let (a, b) = (self.footprint[k], self.footprint[(k + 1) % n]);
+            let e = if ccw { b - a } else { a - b };
+            let m = DVec3::new(e.y, -e.x, 0.0).normalize_or_zero();
+            if m == DVec3::ZERO {
+                continue;
+            }
+            if !clip(a.extend(0.0), m) {
+                return None;
+            }
+        }
+        (t0 <= t1 && entered != DVec3::ZERO).then_some((t0, entered))
     }
 }
 
@@ -224,6 +300,18 @@ impl Aperture {
 pub struct Daylight {
     apertures: Vec<Aperture>,
     pub settings: DaylightSettings,
+    obstructions: Vec<Obstruction>,
+    /// The sun lighting the obstructions' faces: its direction and its direct normal
+    /// illuminance in the same units as the sky (% of the sky's horizontal illuminance).
+    pub sun_on_obstructions: Option<(DVec3, f64)>,
+}
+
+/// What a ray leaving an opening meets.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Seen {
+    Sky,
+    Ground,
+    Obstruction(usize),
 }
 
 /// Cells across an opening side per unit of (side length / distance).
@@ -290,7 +378,35 @@ impl Daylight {
                 });
             }
         }
-        Self { apertures, settings }
+        Self { apertures, settings, obstructions: scene.obstructions.clone(), sun_on_obstructions: None }
+    }
+
+    /// The nearest obstruction a ray from `from` along the unit direction `d` meets.
+    fn first_obstruction(&self, from: DVec3, d: DVec3) -> Option<(usize, f64, DVec3)> {
+        self.obstructions
+            .iter()
+            .enumerate()
+            .filter_map(|(k, o)| o.hit(from, d).map(|(t, n)| (k, t, n)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    /// What a ray leaving the opening at `from` along the unit direction `d` sees, and its luminance.
+    fn outside(&self, from: DVec3, d: DVec3) -> (Seen, f64) {
+        if let Some((k, t, n)) = self.first_obstruction(from, d) {
+            let o = &self.obstructions[k];
+            let at = from + d * t;
+            let e = if n.z > 0.5 {
+                OUTDOOR
+            } else {
+                self.settings.sky.vertical_illuminance() + self.settings.ground_luminance() * PI / 2.0
+            };
+            let sun = self.sun_on_obstructions.map_or(0.0, |(s, edn)| {
+                let c = n.dot(s);
+                if c > 0.0 && s.z > 0.0 && self.first_obstruction(at + n * 1e-6, s).is_none() { edn * c } else { 0.0 }
+            });
+            return (Seen::Obstruction(k), o.reflectance.clamp(0.0, 1.0) * (e + sun) / PI);
+        }
+        if d.z >= 0.0 { (Seen::Sky, self.settings.sky.luminance(d.z)) } else { (Seen::Ground, self.settings.ground_luminance()) }
     }
 
     pub fn has_openings(&self) -> bool {
@@ -356,8 +472,41 @@ impl Daylight {
         e
     }
 
-    /// π · L · τ · F for one cell, F its configuration factor from the point.
+    /// π · L · τ · F for one cell, F its configuration factor from the point. With
+    /// obstructions outside, a cell whose corners see different things is split.
     fn cell(&self, a: &Aperture, p: DVec3, n: DVec3, poly: &[DVec3], ground: f64, occ: Option<&Occluders>) -> f64 {
+        if self.obstructions.is_empty() {
+            return self.cell_once(a, p, n, poly, ground, occ);
+        }
+        self.cell_split(a, p, n, poly, ground, occ, 5)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cell_split(&self, a: &Aperture, p: DVec3, n: DVec3, poly: &[DVec3], ground: f64, occ: Option<&Occluders>, depth: u32) -> f64 {
+        let centre = poly.iter().copied().sum::<DVec3>() / poly.len() as f64;
+        let seen = |q: DVec3| self.outside(q, (q - p).normalize()).0;
+        let first = seen(centre);
+        if depth == 0 || poly.iter().all(|&q| seen(q) == first) {
+            return self.cell_once(a, p, n, poly, ground, occ);
+        }
+        let mid = |x: DVec3, y: DVec3| (x + y) * 0.5;
+        let mut pieces: Vec<Vec<DVec3>> = Vec::new();
+        if poly.len() == 4 {
+            let m: Vec<DVec3> = (0..4).map(|k| mid(poly[k], poly[(k + 1) % 4])).collect();
+            for k in 0..4 {
+                pieces.push(vec![poly[k], m[k], centre, m[(k + 3) % 4]]);
+            }
+        } else {
+            for k in 0..poly.len() {
+                let (x, y) = (poly[k], poly[(k + 1) % poly.len()]);
+                let (xy, yc, cx) = (mid(x, y), mid(y, centre), mid(centre, x));
+                pieces.extend([vec![x, xy, cx], vec![xy, y, yc], vec![cx, yc, centre], vec![xy, yc, cx]]);
+            }
+        }
+        pieces.iter().map(|q| self.cell_split(a, p, n, q, ground, occ, depth - 1)).sum()
+    }
+
+    fn cell_once(&self, a: &Aperture, p: DVec3, n: DVec3, poly: &[DVec3], ground: f64, occ: Option<&Occluders>) -> f64 {
         let f = form_factor_point_to_polygon(p, n, poly);
         if f <= 0.0 {
             return 0.0;
@@ -367,7 +516,11 @@ impl Daylight {
             return 0.0;
         }
         let dir = (centre - p).normalize();
-        let lum = if dir.z >= 0.0 { self.settings.sky.luminance(dir.z) } else { ground };
+        let lum = if self.obstructions.is_empty() {
+            if dir.z >= 0.0 { self.settings.sky.luminance(dir.z) } else { ground }
+        } else {
+            self.outside(centre, dir).1
+        };
         let tau = if a.glazed {
             a.transmittance * glazing_angle_factor(dir.dot(-a.normal))
         } else {
@@ -481,6 +634,10 @@ impl Daylight {
                 if occluders.is_some_and(|o| o.blocked(point, hit + a.normal * 1e-6)) {
                     return 0.0;
                 }
+                // Buildings outside cast shadows.
+                if self.first_obstruction(hit, sun).is_some() {
+                    return 0.0;
+                }
                 if a.glazed { a.transmittance * glazing_angle_factor(c) } else { a.transmittance }
             })
             .sum();
@@ -522,10 +679,13 @@ impl MomentSolution {
 
 /// Solve the daylight at one moment in a prepared scene.
 pub fn solve_moment(scene: &Scene, prepared: &Prepared, moment: Moment, tolerance: f64) -> MomentSolution {
-    let daylight = Daylight::new(scene, moment.sky_settings());
+    let mut daylight = Daylight::new(scene, moment.sky_settings());
     let occ = prepared.occluders();
     let scale = moment.diffuse_horizontal / OUTDOOR;
     let sun = moment.sun.filter(|_| moment.direct_normal > 0.0);
+    if scale > 0.0 {
+        daylight.sun_on_obstructions = sun.map(|s| (s, moment.direct_normal / scale));
+    }
     let direct: Vec<f64> = prepared
         .patches
         .par_iter()
@@ -554,6 +714,60 @@ pub fn compute_sun_grid(grid: &CalcGrid, solution: &MomentSolution) -> GridResul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sunlit_building_face_is_brighter_and_a_shaded_one_is_not() {
+        let mut scene = Scene::rectangle(6.0, 5.0, 3.0, crate::radiosity::Reflectances::default());
+        scene.openings.push(Opening {
+            placement: Placement::Wall { wall: 0, start: 1.0, end: 3.0, bottom: 1.0, top: 2.2 },
+            transmittance: 1.0,
+            glazed: false,
+            depth: 0.0,
+        });
+        // A long block south of the window; its face towards the room faces north (+y).
+        let block = |y0: f64, y1: f64| Obstruction {
+            footprint: vec![DVec2::new(-50.0, y0), DVec2::new(56.0, y0), DVec2::new(56.0, y1), DVec2::new(-50.0, y1)],
+            height: 10.0,
+            reflectance: 0.5,
+        };
+        scene.obstructions.push(block(-15.0, -8.0));
+        let mut d = Daylight::new(&scene, DaylightSettings { sky: Sky::Uniform, ground_reflectance: 0.0 });
+        let (p, n) = (DVec3::new(2.0, 1.5, 1.6), -DVec3::Y);
+        let base = d.direct_at(p, n, None);
+        let (alt, az): (f64, f64) = (30f64.to_radians(), 0.0);
+        let north = DVec3::new(az.sin() * alt.cos(), az.cos() * alt.cos(), alt.sin());
+        d.sun_on_obstructions = Some((north, 100.0));
+        let lit = d.direct_at(p, n, None);
+        // The face seen is lit at 100·cos 30° on top of the sky's 50 lx: its luminance grows
+        // by that ratio, and so does its share of the light at the point.
+        // The face's share: the same block painted black leaves only the sky above it.
+        let face_share = {
+            let mut black = scene.clone();
+            black.obstructions[0].reflectance = 0.0;
+            base - Daylight::new(&black, DaylightSettings { sky: Sky::Uniform, ground_reflectance: 0.0 }).direct_at(p, n, None)
+        };
+        assert!(face_share > 0.0);
+        let expected = base + face_share * 100.0 * 30f64.to_radians().cos() / 50.0;
+        assert!((lit - expected).abs() < 1e-9 * expected.max(1.0), "{lit} vs {expected}");
+        // Sun from the south lights the far side only.
+        d.sun_on_obstructions = Some((DVec3::new(0.0, -north.y, north.z), 100.0));
+        assert!((d.direct_at(p, n, None) - base).abs() < 1e-12);
+        // A sun low in the east, grazing the face, lights it a little; a second block standing
+        // just in front of the face, east of what the window sees (x 20–30 m), shades it.
+        let grazing = DVec3::new(1.0, 0.02, 0.1).normalize();
+        d.sun_on_obstructions = Some((grazing, 100.0));
+        assert!(d.direct_at(p, n, None) - base > 1e-6, "a grazing sun still lights the face");
+        let mut shaded = scene.clone();
+        shaded.obstructions.push(Obstruction {
+            footprint: vec![DVec2::new(20.0, -7.9), DVec2::new(30.0, -7.9), DVec2::new(30.0, -7.5), DVec2::new(20.0, -7.5)],
+            height: 10.0,
+            reflectance: 0.5,
+        });
+        let mut d2 = Daylight::new(&shaded, DaylightSettings { sky: Sky::Uniform, ground_reflectance: 0.0 });
+        assert!((d2.direct_at(p, n, None) - base).abs() < 1e-12, "the second block is out of sight");
+        d2.sun_on_obstructions = Some((grazing, 100.0));
+        assert!((d2.direct_at(p, n, None) - base).abs() < 1e-12, "the face is in the second block's shadow");
+    }
 
     #[test]
     fn sky_luminance_integrates_to_the_outdoor_illuminance() {

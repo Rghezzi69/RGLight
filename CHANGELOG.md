@@ -21,6 +21,9 @@ Notable changes to RGLight, newest first. Dates are when the version was release
 - Window reveals and rooflight wells: a depth for each opening, which cuts the sky, ground
   and sun seen through it. New openings get 0.2 m; older projects keep none. Project format
   version 8.
+- Outside obstructions: buildings and walls outside, drawn and dragged on the plan, shown
+  in 3D and listed in the report. They hide the sky and the sun from windows and rooflights,
+  and their faces reflect daylight and sunlight in. Project format version 9.
 
 ## [0.1.0] - 2026-12-20
 

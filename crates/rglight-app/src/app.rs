@@ -63,6 +63,8 @@ pub struct Room {
     pub areas: Vec<crate::areas::CalcArea>,
     /// Windows and rooflights.
     pub openings: Vec<crate::openings::OpeningItem>,
+    /// Buildings and walls outside, hiding the sky and the sun.
+    pub obstructions: Vec<crate::obstructions::ObstructionItem>,
     pub daylight: crate::openings::DaylightInputs,
     /// Place, date and time for sunlight.
     pub sun: crate::sunlight::SunInputs,
@@ -99,6 +101,7 @@ impl Default for Room {
             standing: false,
             areas: Vec::new(),
             openings: Vec::new(),
+            obstructions: Vec::new(),
             daylight: crate::openings::DaylightInputs::default(),
             sun: crate::sunlight::SunInputs::default(),
             slope: crate::room::CeilingSlope::default(),
@@ -154,6 +157,8 @@ pub enum DragTarget {
     Area(usize),
     /// A window (slides along its wall) or rooflight, by index.
     Opening(usize),
+    /// A building outside, by index.
+    Obstruction(usize),
 }
 
 /// What a click on the plan does.
@@ -219,6 +224,7 @@ pub struct RGLightApp {
     pub layer: Layer,
     /// Window or rooflight whose editor should open.
     pub open_opening: Option<usize>,
+    pub open_obstruction: Option<usize>,
     /// Patches and form factors of the last scene, reused while only luminaires change.
     prepared: Option<(Scene, Arc<Prepared>)>,
     /// Inputs of the last daylight calculation.
@@ -321,6 +327,7 @@ impl RGLightApp {
             sun: None,
             layer: Layer::Electric,
             open_opening: None,
+            open_obstruction: None,
             prepared: None,
             daylight_key: None,
             sun_key: None,
@@ -376,6 +383,7 @@ impl RGLightApp {
         self.open_furniture = None;
         self.open_area = None;
         self.open_opening = None;
+        self.open_obstruction = None;
         self.layer = Layer::Electric;
         // An empty new project has nothing to save.
         self.history.reset(self.snapshot(), true);
@@ -458,6 +466,7 @@ impl RGLightApp {
         self.open_furniture = None;
         self.open_area = None;
         self.open_opening = None;
+        self.open_obstruction = None;
         self.dragging = None;
         self.area_draft = None;
         self.selection.clear();
@@ -561,6 +570,7 @@ impl RGLightApp {
         self.open_furniture = None;
         self.open_area = None;
         self.open_opening = None;
+        self.open_obstruction = None;
         self.dragging = None;
         self.area_draft = None;
         self.selection.clear();
@@ -878,7 +888,7 @@ impl RGLightApp {
         // Moving furniture or openings changes the room, so it uses fewer patches;
         // moving luminaires reuses the room's form factors at full resolution.
         let draft = self.dragging.is_some();
-        let coarse = matches!(self.dragging, Some(DragTarget::Furniture(_) | DragTarget::Opening(_)));
+        let coarse = matches!(self.dragging, Some(DragTarget::Furniture(_) | DragTarget::Opening(_) | DragTarget::Obstruction(_)));
         let inputs = (self.room.clone(), self.groups.clone(), draft);
         if self.last_inputs.as_ref() == Some(&inputs) {
             return;
@@ -983,6 +993,8 @@ impl RGLightApp {
                 }
             }
         };
+        // Outside obstructions matter only to daylight: added after the room's preparation.
+        scene.obstructions = room.obstructions.iter().map(crate::obstructions::ObstructionItem::to_calc).collect();
         // Daylight does not depend on the luminaires: keep it while only they change.
         if room.openings.is_empty() {
             self.daylight = None;
@@ -1516,6 +1528,12 @@ impl RGLightApp {
                     self.tab = Tab::Results;
                 }
             });
+        }
+
+        if !self.room.openings.is_empty() {
+            ui.add_space(6.0);
+            ui.strong("Outside obstructions");
+            crate::obstructions::obstructions_panel(ui, &mut self.room, &self.outline, &mut self.open_obstruction);
         }
 
         if !self.room.openings.is_empty() {

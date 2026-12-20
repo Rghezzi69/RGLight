@@ -39,6 +39,8 @@ pub struct View3d {
     pub show_workplane: bool,
     /// Draw the CAD floor plan on the floor.
     pub show_underlay: bool,
+    /// Buildings outside the room.
+    pub show_buildings: bool,
     gpu: Option<Gpu>,
     /// Screen area of the 3D image in the last frame (for image export).
     last_rect: Rect,
@@ -58,6 +60,7 @@ impl Default for View3d {
             shading: Shading::FalseColour,
             show_workplane: true,
             show_underlay: true,
+            show_buildings: true,
             gpu: None,
             last_rect: Rect::NOTHING,
             export_status: Arc::default(),
@@ -433,6 +436,26 @@ fn build_mesh(app: &RGLightApp, sol: &RadiositySolution, view: &View3d, layer: L
             }
         }
     }
+    // Buildings outside: plain grey blocks, a little darker on the sides than on top. Like
+    // the room's walls they are cut away when they stand between the camera and the room:
+    // every face carries the direction from the building towards the room, so the shader
+    // hides it when the camera is behind the building.
+    if view.show_buildings {
+        let (lo, hi) = crate::app::bounds(&app.outline);
+        let room_centre = ((lo + hi) * 0.5).as_vec2();
+        for o in &app.room.obstructions {
+            let f = o.footprint();
+            let h = o.height.max(0.0) as f32;
+            let towards = (room_centre - glam::Vec2::new(o.x as f32, o.y as f32)).normalize_or_zero().extend(0.0);
+            let (side, top) = (Rgba::from_rgb(0.42, 0.42, 0.46), Rgba::from_rgb(0.55, 0.55, 0.6));
+            for k in 0..f.len() {
+                let (a, b) = (f[k].as_vec2(), f[(k + 1) % f.len()].as_vec2());
+                mesh.quad([a.extend(0.0), b.extend(0.0), b.extend(h), a.extend(h)], [side; 4], towards, true);
+            }
+            let t: Vec<Vec3> = f.iter().map(|p| p.as_vec2().extend(h)).collect();
+            mesh.quad([t[0], t[1], t[2], t[3]], [top; 4], towards, true);
+        }
+    }
     // The CAD floor plan as thin strips on the floor, out to twice the room's size around it.
     if view.show_underlay
         && let Some(u) = app.room.underlay.as_ref().filter(|u| u.show)
@@ -509,14 +532,18 @@ pub fn view_3d(ui: &mut egui::Ui, app: &mut RGLightApp, frame: &eframe::Frame) {
         if app.room.underlay.is_some() {
             ui.checkbox(&mut v.show_underlay, "Floor plan");
         }
+        if !app.room.obstructions.is_empty() {
+            ui.checkbox(&mut v.show_buildings, "Buildings");
+        }
         ui.separator();
         if ui.button("Reset view").clicked() {
-            let (shading, show, plan) = (v.shading, v.show_workplane, v.show_underlay);
+            let (shading, show, plan, buildings) = (v.shading, v.show_workplane, v.show_underlay, v.show_buildings);
             *v = View3d {
                 gpu: v.gpu.take(),
                 shading,
                 show_workplane: show,
                 show_underlay: plan,
+                show_buildings: buildings,
                 export_status: v.export_status.clone(),
                 exporting: v.exporting.clone(),
                 ..View3d::default()

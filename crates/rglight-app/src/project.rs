@@ -21,7 +21,8 @@ const OLD_FORMAT_TAG: &str = "lightplan-project";
 /// 6: place, date and time for sunlight.
 /// 7: several rooms, each with its own luminaire groups.
 /// 8: sloped ceilings, window reveals, luminaires on the ceiling.
-const VERSION: u32 = 8;
+/// 9: buildings outside (obstructions).
+const VERSION: u32 = 9;
 
 #[derive(Serialize, Deserialize)]
 pub struct ProjectFile {

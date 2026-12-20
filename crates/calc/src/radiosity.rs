@@ -221,6 +221,8 @@ pub struct Scene {
     pub furniture: Vec<Furniture>,
     /// Windows and rooflights; they reflect little and let daylight in.
     pub openings: Vec<crate::daylight::Opening>,
+    /// Buildings and walls outside, which hide the sky and the sun from the openings.
+    pub obstructions: Vec<crate::daylight::Obstruction>,
     /// Upper bound on the number of patches (more = finer, slower).
     pub max_patches: usize,
 }
@@ -234,6 +236,7 @@ impl Scene {
             reflectances,
             furniture: Vec::new(),
             openings: Vec::new(),
+            obstructions: Vec::new(),
             max_patches: 1800,
         }
     }

@@ -46,6 +46,7 @@ illuminance 100 lx).
 | TC14 Sun through a glazed window | Direct sun through a 2 × 1.2 m window, τ 0.7 clear glass, sun 40° high: patch on the floor, a wall it cannot reach, a downward face, and the flux on the floor | Geometry and textbook Fresnel transmittance (n = 1.52); flux = Edn·τ(θ)·cos α·A | 8 | 0.007 % | 0.2 % |
 | TC15 Window reveals | Sky and ground light through a 2 × 1.2 m window with a 0.3 m reveal, uniform and CIE overcast skies, on the floor and on vertical planes beside and in front of the window; sun at three positions, flux on the floor | Brute-force integration over the outer face of the opening, keeping only directions that also pass the inner face; for the sun, the overlap of the two faces projected along the sun's direction | 15 | 0.33 % | 1 % |
 | TC16 Sloped ceilings | Closed rooms under a gable (pitched) and a mono-pitch ceiling, isotropic source: total surface area, flux received directly, average reflected illuminance (ρ = 0.5, 0.8); and the daylight factor under a rooflight set in the slope | Exact surface areas; flux balance as TC4; brute-force integration for the tilted rooflight | 14 | 0.22 % | 1 % |
+| TC17 Obstructions outside | Buildings outside the window of TC9: a long block 8 m away and 10 m high, and a 15 m block to one side, under the uniform and CIE overcast skies, on the floor and on vertical planes; a block as bright as the sky (uniform sky, ground and block reflectance 1), which must disappear; and the block's shadow on the window with the sun 30° high | Brute-force integration with an independent ray–box test, faces of luminance ρ·E/π with E from half the sky (vertical sky illuminance integrated numerically) and half the ground; exact equality; geometry: the window lit above z = 5 − 6 tan 30° | 28 | 0.43 % | 1 % |
 
 ### Area sources: why it matters
 
@@ -59,9 +60,11 @@ distance, which keeps the error under 1 %.
 
 ## Not covered yet
 
-- **Outside obstructions** (CIE's façade case with an obstructing building):
-  RGLight does not model buildings outside yet. Window reveals and rooflight
-  wells block light (TC15) but do not reflect it.
+- **Obstructions, in full**: buildings outside are modelled (TC17) with a
+  simplified face brightness: each face is lit by the unobstructed half of the
+  sky and ground in front of it, so buildings do not shade the ground or each
+  other's faces. Window reveals and rooflight wells block light (TC15) but do
+  not reflect it.
 - **CIE general skies other than overcast and uniform** (ISO 15469 types 2–15).
   For sunlight, a clear or partly cloudy sky's diffuse light is taken as
   uniform, and the outdoor illuminances follow the IES daylight availability
