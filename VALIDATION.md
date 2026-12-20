@@ -1,0 +1,70 @@
+# Validation
+
+RGLight's calculation core is checked against test cases modelled on the
+analytical part of **CIE 171:2006**, *Test cases to assess the accuracy of
+lighting computer programs*. Each case builds a scene, calculates it with
+RGLight and compares the result with a reference that does **not** use
+RGLight's own code: a closed-form solution or a brute-force numerical
+integration written out in the test.
+
+The geometry and values were chosen for these tests. They follow the physics of
+the CIE cases but are not copied from the CIE document (which is copyrighted),
+so the numbers below are not the CIE tables. Checking against the published CIE
+tables needs a copy of the document; the test file is set up so that those
+values can be added as extra rows.
+
+Run the checks, with the full comparison tables, with:
+
+```sh
+cargo test -p calc --test cie171 -- --nocapture
+```
+
+They also run with every `cargo test --workspace`, so a change that breaks the
+accuracy fails the build.
+
+## Results
+
+Daylight values are daylight factors in per cent (outdoor horizontal
+illuminance 100 lx).
+
+
+| Case | What is checked | Reference | Points | Largest error | Pass limit |
+|---|---|---|---|---|---|
+| TC1 Point source | Direct illuminance from a source with a strongly varying intensity distribution, on horizontal, vertical and 45° planes, including points beside and above the source | E = I(θ)·cos ε / d² | 15 | < 0.001 % | 0.1 % |
+| TC2 Area source | Direct illuminance close to a 1.2 × 0.6 m Lambertian panel (L = 2000 cd/m²): floor points 0.25–4 m below, and a wall 0.3 m from the panel | Closed-form configuration factor; brute-force integration (360 000 elements) for the wall | 19 | 0.98 % | 2 % |
+| TC3 One reflecting surface | Light reflected once: only the floor reflects (ρ = 0.6), walls and ceiling black; reflected illuminance on the ceiling and three walls | Numerical integration of the floor's exitance (160 000 elements) | 6 | 0.04 % | 3 % |
+| TC4 Inter-reflections | Closed 4 m cube with the same reflectance everywhere (ρ = 0, 0.2, 0.5, 0.8, 0.9) and an isotropic source inside | Flux balance: Ē reflected = ρΦ / ((1 − ρ)A), exact for any closed room | 5 + flux | 0.30 % | 1 % |
+| TC5 Configuration factors | Factor from a floor point to a wall rectangle (perpendicular planes) | Independent strip integration | 4 | < 0.0001 % | 0.0001 % |
+| TC6 Rooflight, unglazed | Sky component under a 2 × 1 m opening 3 m up, uniform and CIE overcast skies | Closed-form configuration factor (uniform sky); brute-force integration, 10⁶ elements (overcast) | 10 | 0.05 % | 1 % |
+| TC7 Clear glass | Directional transmittance of a pane, n = 1.5: 0°, 45°, Brewster's angle, grazing | Textbook Fresnel reflectances | 4 | 0.002 % | 0.02 % |
+| TC8 Rooflight, glazed | As TC6 with glass (τ 0.8 at normal incidence, falling off at oblique angles), CIE overcast sky | Brute-force integration | 5 | 0.05 % | 1 % |
+| TC9 Window, unglazed | Sky and externally reflected (ground, ρ = 0.2) components through a 2 × 1.2 m window: floor points, and vertical planes facing the window at eye level, where the horizon crosses the window | Closed-form perpendicular and parallel configuration factors (uniform sky); brute-force integration (overcast) | 14 | 0.07 % | 1 % |
+| TC10 Window, glazed | As TC9 with glass τ 0.7, CIE overcast sky, including points seeing the window at grazing angles | Brute-force integration | 5 | 0.33 % | 1 % |
+| TC11 Internally reflected daylight | Daylight entering a window under a uniform sky, Φ = A·E(1 + ρg)/2, against the light falling on the room surfaces, and against the light absorbed plus the light leaving again through the window | Exact flux balance | 2 | 0.19 % | 2 % |
+
+### Area sources: why it matters
+
+TC2 also computes the same points with the panel treated as a single point
+source, as many simple programs do. That model is wrong by **+395 %** directly
+under the panel at 0.25 m, **+29 %** at 1 m, and **−4 % to +26 %** on the nearby
+wall. RGLight uses the photometric data as a point source only beyond five
+times the luminaire's luminous size. Nearer, it splits the luminous opening
+(from the IES or EULUMDAT file) into cells no larger than a tenth of the
+distance, which keeps the error under 1 %.
+
+## Not covered yet
+
+- **Outside obstructions** (CIE's façade case with an obstructing building):
+  RGLight does not model buildings outside yet. Window reveals (wall
+  thickness) are not modelled either.
+- **CIE general skies other than overcast and uniform** (ISO 15469 types 2–15)
+  and **sunlight**.
+- **Experimental cases** (measured rooms): these need the CIE measurement data.
+- **Specular or partly specular surfaces**: RGLight treats every surface as
+  perfectly diffuse (Lambertian), as most lighting software does.
+- **Accuracy of the photometric files themselves**: RGLight reproduces what
+  the file says; a file with a wrong distribution or luminous size gives wrong
+  results near the luminaire.
+- **UGR**: checked separately against hand calculations and the Guth position
+  index tables (unit tests in `crates/calc/src/metrics.rs`), not against
+  CIE 117/190 worked examples.

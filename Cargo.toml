@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/photometry", "crates/calc", "crates/rglight-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Rghezzi69/RGLight"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Keep numeric code fast in debug builds too.
+[profile.dev.package."*"]
+opt-level = 2
+
+# The calculation engine is numeric; optimise it even in debug builds.
+[profile.dev.package.calc]
+opt-level = 3
+[profile.dev.package.photometry]
+opt-level = 3

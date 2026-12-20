@@ -1,0 +1,1301 @@
+use crate::groups::{Arrangement, LuminaireGroup, PanelContext};
+use crate::history::{History, Snapshot};
+use crate::project::{EmbeddedPhotometry, ProjectFile, EXTENSION, OLD_EXTENSION};
+use crate::room::{FurnitureItem, RoomShape, EXAMPLE_OUTLINE};
+use crate::view3d::View3d;
+use calc::radiosity::{self, Prepared, RadiositySolution, Reflectances, Scene};
+use calc::{
+    compute_grid_direct, compute_grid_total, en12464_spacing, geometry, CalcGrid, GridResult,
+    LuminaireInstance,
+};
+use glam::{DVec2, DVec3};
+use eframe::egui::{self, Color32, RichText};
+use photometry::{decode_text, parse_eulumdat, parse_ies, PhotometricType, Photometry, SourceFormat, Symmetry};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+pub struct LibraryEntry {
+    pub path: PathBuf,
+    pub photometry: Arc<Photometry>,
+    /// Original file text, embedded when the project is saved.
+    pub text: String,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Room {
+    pub shape: RoomShape,
+    pub length: f64,
+    pub width: f64,
+    /// L-shape: size of the notch cut from the corner at (length, width).
+    pub notch_length: f64,
+    pub notch_width: f64,
+    /// Custom shape: one corner per line, x, y.
+    pub outline_text: String,
+    pub height: f64,
+    pub workplane: f64,
+    pub margin: f64,
+    pub auto_spacing: bool,
+    pub spacing: f64,
+    pub maintenance_factor: f64,
+    pub ceiling_reflectance: f64,
+    pub wall_reflectance: f64,
+    pub floor_reflectance: f64,
+    pub interreflections: bool,
+    pub furniture: Vec<FurnitureItem>,
+    /// EN 12464-1 room or task type (an id from `standards::TASKS`, or `custom`).
+    pub task: String,
+    /// Requirements used when `task` is `custom`.
+    pub custom_requirement: crate::standards::Requirement,
+    /// Colour rendering index of the light sources, from the data sheet.
+    pub ra: f64,
+    /// Observers stand (eye height 1.6 m) rather than sit (1.2 m).
+    pub standing: bool,
+    /// Task areas and calculation grids.
+    pub areas: Vec<crate::areas::CalcArea>,
+    /// Windows and rooflights.
+    pub openings: Vec<crate::openings::OpeningItem>,
+    pub daylight: crate::openings::DaylightInputs,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        let r = Reflectances::default();
+        Self {
+            shape: RoomShape::Rectangle,
+            length: 8.0,
+            width: 6.0,
+            notch_length: 3.0,
+            notch_width: 2.5,
+            outline_text: EXAMPLE_OUTLINE.into(),
+            height: 3.0,
+            workplane: 0.8,
+            margin: 0.5,
+            auto_spacing: true,
+            spacing: 0.5,
+            maintenance_factor: 0.8,
+            ceiling_reflectance: r.ceiling,
+            wall_reflectance: r.walls,
+            floor_reflectance: r.floor,
+            interreflections: true,
+            furniture: Vec::new(),
+            task: "office-writing".into(),
+            custom_requirement: crate::standards::Requirement::default(),
+            ra: 80.0,
+            standing: false,
+            areas: Vec::new(),
+            openings: Vec::new(),
+            daylight: crate::openings::DaylightInputs::default(),
+        }
+    }
+}
+
+/// Something being dragged on the plan.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DragTarget {
+    Furniture(usize),
+    /// Group, and point index within an individual group.
+    Luminaire(usize, usize),
+    /// A task area or grid, by index.
+    Area(usize),
+    /// A window (slides along its wall) or rooflight, by index.
+    Opening(usize),
+}
+
+/// What a click on the plan does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlanTool {
+    /// Select, and drag furniture and individually placed luminaires.
+    Select,
+    /// Click to add a luminaire to the active group.
+    Place,
+    /// Drag a rectangle to add a task area.
+    Area,
+    /// Click a wall to add a window, or the ceiling area to add a rooflight.
+    Openings,
+}
+
+/// Averages over the room surfaces, maintained (lux).
+#[derive(Clone, Copy, Default)]
+pub struct SurfaceAverages {
+    pub ceiling: f64,
+    pub walls: f64,
+    pub floor: f64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Plan,
+    View3d,
+    Results,
+}
+
+pub struct RGLightApp {
+    pub library: Vec<Arc<LibraryEntry>>,
+    pub selected: Option<usize>,
+    pub room: Room,
+    pub groups: Vec<LuminaireGroup>,
+    /// Group that receives luminaires placed on the plan.
+    pub active_group: Option<usize>,
+    /// Group whose editor should open (set by clicking a luminaire on the plan).
+    pub open_group: Option<usize>,
+    /// For each calculated luminaire: its group, and its point index if placed individually.
+    pub luminaire_source: Vec<(usize, Option<usize>)>,
+    pub plan_tool: PlanTool,
+    pub luminaires: Vec<LuminaireInstance>,
+    pub grid: CalcGrid,
+    pub result: Option<GridResult>,
+    pub direct_avg: f64,
+    pub surfaces: Option<SurfaceAverages>,
+    /// Wall, ceiling and cylindrical grids and UGR (kept from the last full calculation while dragging).
+    pub more: Option<crate::results::MoreResults>,
+    /// Light on the room surfaces (direct only when reflected light is off).
+    pub solution: Option<Arc<RadiositySolution>>,
+    /// Daylight factor, when the room has windows or rooflights.
+    pub daylight: Option<crate::openings::DaylightResults>,
+    /// Plan and 3D show the daylight factor instead of electric light.
+    pub show_daylight: bool,
+    /// Window or rooflight whose editor should open.
+    pub open_opening: Option<usize>,
+    /// Patches and form factors of the last scene, reused while only luminaires change.
+    prepared: Option<(Scene, Arc<Prepared>)>,
+    /// Inputs of the last daylight calculation.
+    daylight_key: Option<(Scene, calc::daylight::DaylightSettings, [f64; 3])>,
+    pub view3d: View3d,
+    pub tab: Tab,
+    pub calc_ms: f64,
+    pub show_values: bool,
+    /// Floor outline actually used for the calculation (anticlockwise).
+    pub outline: Vec<DVec2>,
+    pub floor_area: f64,
+    pub outline_error: Option<String>,
+    /// Furniture item whose editor should open (set by clicking it on the plan).
+    pub open_furniture: Option<usize>,
+    /// Furniture item being dragged on the plan.
+    pub dragging: Option<DragTarget>,
+    /// Task area or grid whose editor should open.
+    pub open_area: Option<usize>,
+    /// Corners of a task area being drawn on the plan.
+    pub area_draft: Option<(DVec2, DVec2)>,
+    /// Snapping and alignment while placing luminaires.
+    pub snap: crate::snap::SnapSettings,
+    /// Luminaire position minus pointer position when a drag started.
+    pub drag_offset: DVec2,
+    /// Selected individually placed luminaires (group, point).
+    pub selection: Vec<crate::selection::Pick>,
+    /// Start positions of the selection when a drag began.
+    pub drag_start: Vec<(crate::selection::Pick, crate::groups::Point)>,
+    /// Corners of the selection box being dragged on the plan.
+    pub select_box: Option<(DVec2, DVec2)>,
+    project_path: Option<PathBuf>,
+    title: String,
+    log: Vec<(bool, String)>,
+    /// Inputs of the last calculation, and whether it was a quick draft (while dragging).
+    last_inputs: Option<(Room, Vec<LuminaireGroup>, bool)>,
+    show_about: bool,
+    pub history: History,
+    /// An action waiting on the "Save changes?" dialog.
+    leaving: Option<Leave>,
+    /// Why the last save from that dialog failed.
+    unsaved_error: Option<String>,
+    /// The user has agreed to close (saved or discarded changes).
+    close_confirmed: bool,
+}
+
+/// Actions that replace or close the current project.
+#[derive(Clone, Debug)]
+enum Leave {
+    New,
+    Open(PathBuf),
+    OpenDialog,
+    Close,
+}
+
+impl RGLightApp {
+    pub fn with_files(files: Vec<PathBuf>) -> Self {
+        let room = Room::default();
+        let mut app = Self {
+            library: Vec::new(),
+            selected: None,
+            grid: CalcGrid::horizontal(room.length, room.width, room.workplane, room.margin, room.spacing),
+            room,
+            groups: Vec::new(),
+            active_group: None,
+            open_group: None,
+            luminaire_source: Vec::new(),
+            more: None,
+            open_area: None,
+            area_draft: None,
+            snap: crate::snap::SnapSettings::default(),
+            drag_offset: DVec2::ZERO,
+            selection: Vec::new(),
+            drag_start: Vec::new(),
+            select_box: None,
+            plan_tool: PlanTool::Select,
+            luminaires: Vec::new(),
+            result: None,
+            direct_avg: 0.0,
+            surfaces: None,
+            solution: None,
+            daylight: None,
+            show_daylight: false,
+            open_opening: None,
+            prepared: None,
+            daylight_key: None,
+            view3d: View3d::default(),
+            tab: Tab::Plan,
+            calc_ms: 0.0,
+            show_values: true,
+            outline: Vec::new(),
+            floor_area: 0.0,
+            outline_error: None,
+            open_furniture: None,
+            dragging: None,
+            project_path: None,
+            title: String::new(),
+            log: Vec::new(),
+            last_inputs: None,
+            show_about: false,
+            history: History::default(),
+            leaving: None,
+            unsaved_error: None,
+            close_confirmed: false,
+        };
+        let (projects, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|p| is_project(p));
+        if let Some(p) = projects.into_iter().next() {
+            app.open_project(&p);
+        }
+        app.import(files);
+        // Unsaved only if luminaire files were imported into a new project.
+        let saved = app.project_path.is_some() || app.library.is_empty();
+        app.history.reset(app.snapshot(), saved);
+        app
+    }
+
+    fn new_project(&mut self) {
+        self.library.clear();
+        self.selected = None;
+        self.room = Room::default();
+        self.groups.clear();
+        self.active_group = None;
+        self.plan_tool = PlanTool::Select;
+        self.project_path = None;
+        self.last_inputs = None;
+        self.dragging = None;
+        self.area_draft = None;
+        self.selection.clear();
+        self.select_box = None;
+        self.open_group = None;
+        self.open_furniture = None;
+        self.open_area = None;
+        self.open_opening = None;
+        self.show_daylight = false;
+        // An empty new project has nothing to save.
+        self.history.reset(self.snapshot(), true);
+        self.log.push((true, "New project".into()));
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot::of(&self.room, &self.groups, &self.library)
+    }
+
+    /// Put back a state from the undo history.
+    fn restore(&mut self, s: Snapshot) {
+        self.room = s.room;
+        self.groups = s.groups;
+        self.library = s.library;
+        let clamp = |v: Option<usize>, n: usize| v.filter(|&i| i < n);
+        self.selected = clamp(self.selected, self.library.len()).or((!self.library.is_empty()).then_some(0));
+        self.active_group = clamp(self.active_group, self.groups.len()).or((!self.groups.is_empty()).then_some(0));
+        self.open_group = None;
+        self.open_furniture = None;
+        self.open_area = None;
+        self.open_opening = None;
+        self.dragging = None;
+        self.area_draft = None;
+        self.selection.clear();
+        self.select_box = None;
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(s) = self.history.undo(self.snapshot()) {
+            self.restore(s);
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(s) = self.history.redo(self.snapshot()) {
+            self.restore(s);
+        }
+    }
+
+    pub fn is_modified(&self) -> bool {
+        self.history.is_modified(&self.room, &self.groups, &self.library)
+    }
+
+    fn open_project(&mut self, path: &Path) {
+        let project = match ProjectFile::load(path) {
+            Ok(p) => p,
+            Err(e) => {
+                self.log.push((false, format!("{}: {e}", file_name(path))));
+                return;
+            }
+        };
+        self.new_project();
+        self.log.pop();
+        for emb in &project.luminaires {
+            match emb.parse() {
+                Ok(p) => self.library.push(Arc::new(LibraryEntry {
+                    path: PathBuf::from(&emb.file_name),
+                    photometry: Arc::new(p),
+                    text: emb.text.clone(),
+                })),
+                Err(e) => self.log.push((false, e)),
+            }
+        }
+        self.room = project.room;
+        self.groups = project.groups;
+        for g in &mut self.groups {
+            if g.luminaire.is_some_and(|i| i >= self.library.len()) {
+                g.luminaire = None;
+            }
+        }
+        self.active_group = (!self.groups.is_empty()).then_some(0);
+        self.selected = self.groups.iter().find_map(|g| g.luminaire).or((!self.library.is_empty()).then_some(0));
+        self.project_path = Some(path.to_path_buf());
+        self.history.reset(self.snapshot(), true);
+        self.log.push((true, format!("Opened {}", file_name(path))));
+    }
+
+    /// Save, asking for a file name when needed. True when the project was written.
+    fn save_project(&mut self, save_as: bool) -> bool {
+        let path = match (&self.project_path, save_as) {
+            (Some(p), false) => p.clone(),
+            _ => {
+                let Some(mut p) = rfd::FileDialog::new()
+                    .set_title("Save project")
+                    .add_filter("RGLight project", &[EXTENSION])
+                    .set_file_name(format!("project.{EXTENSION}"))
+                    .save_file()
+                else {
+                    return false;
+                };
+                if p.extension().is_none() {
+                    p.set_extension(EXTENSION);
+                }
+                p
+            }
+        };
+        let luminaires = self
+            .library
+            .iter()
+            .map(|e| EmbeddedPhotometry::new(file_name(&e.path), e.photometry.format, e.text.clone()))
+            .collect();
+        match ProjectFile::new(self.room.clone(), self.groups.clone(), luminaires).save(&path) {
+            Ok(()) => {
+                self.history.mark_saved(self.snapshot());
+                self.log.push((true, format!("Saved {}", file_name(&path))));
+                self.project_path = Some(path);
+                self.unsaved_error = None;
+                true
+            }
+            Err(e) => {
+                let msg = format!("Could not save {}: {e}", file_name(&path));
+                self.unsaved_error = Some(msg.clone());
+                self.log.push((false, msg));
+                false
+            }
+        }
+    }
+
+    /// Do something that replaces or closes the project, first asking about
+    /// unsaved changes if there are any.
+    fn request(&mut self, action: Leave) {
+        if self.is_modified() {
+            self.unsaved_error = None;
+            self.leaving = Some(action);
+        } else {
+            self.leave(action);
+        }
+    }
+
+    fn leave(&mut self, action: Leave) {
+        match action {
+            Leave::New => self.new_project(),
+            Leave::Open(p) => self.open_project(&p),
+            Leave::OpenDialog => {
+                if let Some(p) = rfd::FileDialog::new().add_filter("RGLight project", &[EXTENSION, OLD_EXTENSION]).pick_file() {
+                    self.open_project(&p);
+                }
+            }
+            Leave::Close => self.close_confirmed = true,
+        }
+    }
+
+    /// The "Save changes?" dialog shown while an action waits on unsaved changes.
+    fn unsaved_dialog(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.leaving.clone() else {
+            return;
+        };
+        let name = self.project_path.as_deref().map(file_name).unwrap_or_else(|| "Untitled".into());
+        let what = match action {
+            Leave::Close => "before closing",
+            Leave::New => "before starting a new project",
+            Leave::Open(_) | Leave::OpenDialog => "before opening another project",
+        };
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::unique("unsaved_changes")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.heading("Unsaved changes");
+            ui.label(format!("Do you want to save the changes to {name} {what}?"));
+            ui.label(RichText::new("If you don't save, your changes will be lost.").weak());
+            if let Some(e) = &self.unsaved_error {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    choice = Some(1);
+                }
+                if ui.button("Don't save").clicked() {
+                    choice = Some(2);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(0);
+                }
+            });
+        });
+        if modal.should_close() && choice.is_none() {
+            choice = Some(0); // Escape or a click outside
+        }
+        match choice {
+            Some(1) => {
+                if self.save_project(false) {
+                    self.leaving = None;
+                    self.leave(action);
+                }
+            }
+            Some(2) => {
+                self.leaving = None;
+                self.leave(action);
+            }
+            Some(_) => self.leaving = None,
+            None => {}
+        }
+    }
+
+    /// Import any number of photometric files. Every file the parser can read
+    /// is accepted; problems are reported, never silently dropped.
+    pub fn import(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        for path in paths {
+            if path.is_dir() {
+                let mut found: Vec<PathBuf> = std::fs::read_dir(&path)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| is_photometric(p))
+                    .collect();
+                found.sort();
+                self.import(found);
+                continue;
+            }
+            if is_project(&path) {
+                self.request(Leave::Open(path));
+                continue;
+            }
+            match read_photometry(&path) {
+                Ok((p, text)) => {
+                    let name = file_name(&path);
+                    let msg = if p.warnings.is_empty() {
+                        format!("Imported {name}")
+                    } else {
+                        format!("Imported {name} with {} warning(s)", p.warnings.len())
+                    };
+                    self.log.push((true, msg));
+                    self.library.push(Arc::new(LibraryEntry { path, photometry: Arc::new(p), text }));
+                    let idx = self.library.len() - 1;
+                    self.selected = Some(idx);
+                    // The first luminaire imported gets a starting array; groups without a type take it too.
+                    if self.groups.is_empty() {
+                        self.groups.push(LuminaireGroup::array("Array 1", Some(idx), self.room.height));
+                        self.active_group = Some(0);
+                    } else {
+                        for g in self.groups.iter_mut().filter(|g| g.luminaire.is_none()) {
+                            g.luminaire = Some(idx);
+                        }
+                    }
+                }
+                Err(e) => self.log.push((false, format!("{}: {e}", file_name(&path)))),
+            }
+        }
+    }
+
+    /// Run the full calculation now, whatever changed (used before exporting and in tests).
+    pub fn recalculate_now(&mut self) {
+        self.last_inputs = None;
+        self.recalculate_if_needed();
+    }
+
+    /// The project's name: its file name without extension, or "Untitled project".
+    pub fn project_name(&self) -> String {
+        self.project_path
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .map_or("Untitled project".into(), |s| s.to_string_lossy().into_owned())
+    }
+
+    /// Ask where to save, then write the PDF report.
+    fn export_report(&mut self) {
+        self.recalculate_now();
+        let name = self.project_name();
+        let Some(mut path) = rfd::FileDialog::new()
+            .set_title("Export PDF report")
+            .add_filter("PDF", &["pdf"])
+            .set_file_name(format!("{name}.pdf"))
+            .save_file()
+        else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("pdf");
+        }
+        let result = crate::report::build(self, &name, &crate::report::today())
+            .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()));
+        match result {
+            Ok(()) => self.log.push((true, format!("Saved report {}", file_name(&path)))),
+            Err(e) => self.log.push((false, format!("Could not save the report: {e}"))),
+        }
+    }
+
+    fn recalculate_if_needed(&mut self) {
+        // While furniture is being dragged, a coarser draft keeps the view responsive;
+        // the full calculation runs when the drag ends.
+        // Moving furniture or openings changes the room, so it uses fewer patches;
+        // moving luminaires reuses the room's form factors at full resolution.
+        let draft = self.dragging.is_some();
+        let coarse = matches!(self.dragging, Some(DragTarget::Furniture(_) | DragTarget::Opening(_)));
+        let inputs = (self.room.clone(), self.groups.clone(), draft);
+        if self.last_inputs.as_ref() == Some(&inputs) {
+            return;
+        }
+        let room = &self.room;
+        let outline = match crate::room::outline(room) {
+            Ok(o) => {
+                self.outline_error = None;
+                o
+            }
+            Err(e) => {
+                self.outline_error = Some(e);
+                // Keep the last good outline (or a plain rectangle) so the view stays useful.
+                if self.outline.len() >= 3 {
+                    self.outline.clone()
+                } else {
+                    geometry::normalise(&[
+                        DVec2::ZERO,
+                        DVec2::new(room.length, 0.0),
+                        DVec2::new(room.length, room.width),
+                        DVec2::new(0.0, room.width),
+                    ])
+                }
+            }
+        };
+        let (min, max) = bounds(&outline);
+        let span = max - min;
+        let spacing = if room.auto_spacing { en12464_spacing(span.x.max(span.y)) } else { room.spacing };
+        let furniture: Vec<_> = room.furniture.iter().map(FurnitureItem::to_calc).collect();
+        let margin = room.margin.min(span.x.min(span.y) / 2.0 - 0.05).max(0.0);
+        self.grid = CalcGrid::horizontal_in(&outline, room.workplane, margin, spacing, &furniture);
+        self.luminaires.clear();
+        self.luminaire_source.clear();
+        for (gi, g) in self.groups.iter().enumerate() {
+            let Some(entry) = g.luminaire.and_then(|i| self.library.get(i)) else { continue };
+            if !g.enabled {
+                continue;
+            }
+            for (pi, p) in g.positions(&outline).into_iter().enumerate() {
+                self.luminaires.push(LuminaireInstance {
+                    rotation_deg: g.rotation_of(pi),
+                    tilt_deg: g.tilt_deg,
+                    dimming: g.dimming,
+                    ..LuminaireInstance::new(entry.photometry.clone(), p.extend(g.mounting_height))
+                });
+                let point = (g.arrangement == Arrangement::Individual).then_some(pi);
+                self.luminaire_source.push((gi, point));
+            }
+        }
+        self.floor_area = geometry::signed_area(&outline).abs();
+        let started = std::time::Instant::now();
+        let mf = room.maintenance_factor;
+        self.result = None;
+        self.surfaces = None;
+        if !draft {
+            self.more = None;
+        }
+        self.solution = None;
+        let reflectances = if room.interreflections {
+            Reflectances { ceiling: room.ceiling_reflectance, walls: room.wall_reflectance, floor: room.floor_reflectance }
+        } else {
+            Reflectances { ceiling: 0.0, walls: 0.0, floor: 0.0 }
+        };
+        let mut scene = Scene::new(outline.clone(), room.height, reflectances);
+        if coarse {
+            scene.max_patches = 500;
+        }
+        scene.furniture = furniture
+            .into_iter()
+            .map(|mut f| {
+                if !room.interreflections {
+                    f.reflectance = 0.0;
+                }
+                f
+            })
+            .collect();
+        scene.openings = room.openings.iter().map(crate::openings::OpeningItem::to_calc).collect();
+        let prepared = if self.luminaires.is_empty() && room.openings.is_empty() {
+            None
+        } else {
+            match &self.prepared {
+                Some((s, p)) if *s == scene => Some(p.clone()),
+                _ => {
+                    let p = Arc::new(radiosity::prepare(&scene));
+                    self.prepared = Some((scene.clone(), p.clone()));
+                    Some(p)
+                }
+            }
+        };
+        // Daylight does not depend on the luminaires: keep it while only they change.
+        if room.openings.is_empty() {
+            self.daylight = None;
+            self.daylight_key = None;
+        } else if let Some(prepared) = &prepared {
+            let settings = room.daylight.to_calc();
+            let key = (scene.clone(), settings, [room.workplane, margin, spacing]);
+            if self.daylight.is_none() || self.daylight_key.as_ref() != Some(&key) {
+                let sol = Arc::new(calc::daylight::solve(&scene, prepared, settings, 1e-4));
+                let grid = calc::daylight::compute_grid(&self.grid, &sol);
+                self.daylight = Some(crate::openings::DaylightResults::new(sol, grid));
+                self.daylight_key = Some(key);
+            }
+        }
+        if let (false, Some(prepared)) = (self.luminaires.is_empty(), &prepared) {
+            let sol = Arc::new(radiosity::solve_prepared(prepared, &self.luminaires, 1e-4));
+            let direct = compute_grid_direct(&self.luminaires, &self.grid, mf, &sol);
+            self.direct_avg = direct.stats.avg;
+            self.solution = Some(sol.clone());
+            if !draft {
+                self.more = Some(crate::results::compute(crate::results::Inputs {
+                    luminaires: &self.luminaires,
+                    solution: &sol,
+                    outline: &outline,
+                    height: room.height,
+                    margin,
+                    spacing,
+                    furniture: &scene.furniture,
+                    maintenance_factor: mf,
+                    eye_height: if room.standing { 1.6 } else { 1.2 },
+                    areas: &room.areas,
+                }));
+            }
+            self.result = Some(if room.interreflections {
+                self.surfaces = Some(SurfaceAverages {
+                    ceiling: sol.average_illuminance(|s| s == radiosity::Surface::Ceiling) * mf,
+                    walls: sol.average_illuminance(radiosity::Surface::is_wall) * mf,
+                    floor: sol.average_illuminance(|s| s == radiosity::Surface::Floor) * mf,
+                });
+                compute_grid_total(&self.luminaires, &self.grid, mf, Some(&sol))
+            } else {
+                direct
+            });
+        }
+        self.outline = outline;
+        self.calc_ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.last_inputs = Some(inputs);
+    }
+
+    /// Maintained (direct, reflected) illuminance at a point, with shadows.
+    pub fn illuminance_at(&self, point: DVec3, normal: DVec3) -> Option<(f64, f64)> {
+        let sol = self.solution.as_ref()?;
+        let mf = self.room.maintenance_factor;
+        let direct = sol.direct_at(&self.luminaires, point, normal) * mf;
+        let reflected = if self.room.interreflections { sol.indirect_at(point, normal) * mf } else { 0.0 };
+        Some((direct, reflected))
+    }
+
+    /// Daylight factor (sky and ground, reflected) at a point, in %.
+    pub fn daylight_at(&self, point: DVec3, normal: DVec3) -> Option<(f64, f64)> {
+        let sol = &self.daylight.as_ref()?.solution;
+        let reflected = if self.room.interreflections { sol.radiosity.indirect_at(point, normal) } else { 0.0 };
+        Some((sol.direct_at(point, normal), reflected))
+    }
+
+    /// Display name of a room surface.
+    pub fn surface_name(&self, s: radiosity::Surface) -> String {
+        match s {
+            radiosity::Surface::Floor => "Floor".into(),
+            radiosity::Surface::Ceiling => "Ceiling".into(),
+            radiosity::Surface::Wall(k) => format!("Wall {}", k + 1),
+            radiosity::Surface::Furniture(k) => {
+                self.room.furniture.get(k).map_or("Furniture".into(), |f| format!("{} {}", f.name, k + 1))
+            }
+            radiosity::Surface::Opening(k) => {
+                self.room.openings.get(k).map_or("Window".into(), |o| format!("{} {}", o.name, k + 1))
+            }
+        }
+    }
+
+    /// Reflectance to show a surface with (the user's value, even when reflected light is off).
+    pub fn display_reflectance(&self, s: radiosity::Surface) -> f64 {
+        match s {
+            radiosity::Surface::Floor => self.room.floor_reflectance,
+            radiosity::Surface::Ceiling => self.room.ceiling_reflectance,
+            radiosity::Surface::Wall(_) => self.room.wall_reflectance,
+            radiosity::Surface::Furniture(k) => self.room.furniture.get(k).map_or(0.5, |f| f.reflectance),
+            radiosity::Surface::Opening(k) => self.room.openings.get(k).map_or(0.0, |o| o.to_calc().reflectance()),
+        }
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("New project").clicked() {
+                    ui.close();
+                    self.request(Leave::New);
+                }
+                if ui.button("Open project…").clicked() {
+                    ui.close();
+                    self.request(Leave::OpenDialog);
+                }
+                if ui.add(egui::Button::new("Save project").shortcut_text(ctx.format_shortcut(&SAVE))).clicked() {
+                    ui.close();
+                    self.save_project(false);
+                }
+                if ui.button("Save project as…").clicked() {
+                    ui.close();
+                    self.save_project(true);
+                }
+                ui.separator();
+                if ui.button("Exit").clicked() {
+                    ui.close();
+                    self.request(Leave::Close);
+                }
+                ui.separator();
+                if ui.button("Import luminaire files…").clicked() {
+                    ui.close();
+                    self.pick_files();
+                }
+                if ui
+                    .add_enabled(self.result.is_some() || self.daylight.is_some(), egui::Button::new("Export PDF report…"))
+                    .on_disabled_hover_text("Import a luminaire and place it, or add a window, first")
+                    .clicked()
+                {
+                    ui.close();
+                    self.export_report();
+                }
+                ui.separator();
+                if ui.button("Import a folder…").clicked() {
+                    ui.close();
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        self.import([dir]);
+                    }
+                }
+            });
+            ui.menu_button("Edit", |ui| {
+                let undo = match self.history.undo_label() {
+                    Some(l) => format!("Undo {l}"),
+                    None => "Undo".into(),
+                };
+                let b = egui::Button::new(undo).shortcut_text(ctx.format_shortcut(&UNDO));
+                if ui.add_enabled(self.history.can_undo(), b).clicked() {
+                    ui.close();
+                    self.undo();
+                }
+                let redo = match self.history.redo_label() {
+                    Some(l) => format!("Redo {l}"),
+                    None => "Redo".into(),
+                };
+                let b = egui::Button::new(redo).shortcut_text(ctx.format_shortcut(if cfg!(target_os = "macos") { &REDO } else { &REDO_ALT }));
+                if ui.add_enabled(self.history.can_redo(), b).clicked() {
+                    ui.close();
+                    self.redo();
+                }
+            });
+            ui.menu_button("Help", |ui| {
+                if ui.button("About RGLight").clicked() {
+                    ui.close();
+                    self.show_about = true;
+                }
+            });
+        });
+    }
+
+    /// Keyboard shortcuts. While a text field has focus it keeps Ctrl+Z for its own text.
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.text_edit_focused() {
+            return;
+        }
+        let (undo, redo, save) = ctx.input_mut(|i| {
+            // Ctrl+Shift+Z must be checked before Ctrl+Z, which also matches it.
+            let redo = i.consume_shortcut(&REDO) || i.consume_shortcut(&REDO_ALT);
+            (i.consume_shortcut(&UNDO), redo, i.consume_shortcut(&SAVE))
+        });
+        if undo {
+            self.undo();
+        }
+        if redo {
+            self.redo();
+        }
+        if save {
+            self.save_project(false);
+        }
+    }
+
+    fn pick_files(&mut self) {
+        if let Some(files) = rfd::FileDialog::new()
+            .set_title("Import luminaire photometry")
+            .add_filter("Photometric files (IES, EULUMDAT)", &["ies", "IES", "ldt", "LDT", "eul", "EUL"])
+            .add_filter("All files", &["*"])
+            .pick_files()
+        {
+            self.import(files);
+        }
+    }
+
+    fn library_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Luminaires");
+        ui.horizontal(|ui| {
+            if ui.button("Import…").clicked() {
+                self.pick_files();
+            }
+            ui.label(RichText::new("or drop .ies / .ldt files here").weak());
+        });
+        ui.separator();
+
+        let mut remove = None;
+        egui::ScrollArea::vertical()
+            .id_salt("library")
+            .max_height(180.0)
+            .show(ui, |ui| {
+                if self.library.is_empty() {
+                    ui.label(RichText::new("No luminaires yet.").weak());
+                }
+                for (i, entry) in self.library.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let name = entry.photometry.display_name();
+                        if ui.selectable_label(self.selected == Some(i), name).clicked() {
+                            self.selected = Some(i);
+                        }
+                        if ui.small_button("Remove").on_hover_text("Remove from project").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+            });
+        if let Some(i) = remove {
+            self.library.remove(i);
+            let fix = |sel: &mut Option<usize>| {
+                *sel = match *sel {
+                    Some(s) if s == i => None,
+                    Some(s) if s > i => Some(s - 1),
+                    other => other,
+                }
+            };
+            fix(&mut self.selected);
+            for g in &mut self.groups {
+                fix(&mut g.luminaire);
+            }
+        }
+
+        ui.separator();
+        let Some(entry) = self.selected.and_then(|i| self.library.get(i)) else {
+            return;
+        };
+        let p = &entry.photometry;
+        egui::ScrollArea::vertical().id_salt("details").show(ui, |ui| {
+            ui.label(RichText::new(p.display_name()).strong());
+            egui::Grid::new("photometry_facts").num_columns(2).striped(true).show(ui, |ui| {
+                let row = |ui: &mut egui::Ui, k: &str, v: String| {
+                    ui.label(k);
+                    ui.label(v);
+                    ui.end_row();
+                };
+                row(ui, "Manufacturer", p.manufacturer.clone());
+                row(ui, "Description", p.luminaire.clone());
+                row(ui, "File", file_name(&entry.path));
+                row(ui, "Format", match p.format {
+                    SourceFormat::Ies => "IES LM-63".into(),
+                    SourceFormat::Eulumdat => "EULUMDAT".into(),
+                });
+                row(ui, "Photometry", format!("{} · {}", type_name(p.photometric_type), symmetry_name(p.symmetry)));
+                row(ui, "Angles", format!("{} horizontal × {} vertical", p.h_angles.len(), p.v_angles.len()));
+                let flux = p.integrated_flux();
+                row(ui, "Luminaire flux", if flux.is_finite() { format!("{flux:.0} lm") } else { "n/a".into() });
+                row(ui, "Lamp flux", p.lamp_lumens.map_or("absolute photometry".into(), |l| format!("{l:.0} lm")));
+                row(ui, "Max intensity", format!("{:.0} cd", p.max_candela()));
+                if let Some(w) = p.input_watts {
+                    row(ui, "Input power", format!("{w:.1} W"));
+                    if flux.is_finite() && w > 0.0 {
+                        row(ui, "Efficacy", format!("{:.0} lm/W", flux / w));
+                    }
+                }
+                row(ui, "Luminous size", format!(
+                    "{:.3} × {:.3} × {:.3} m",
+                    p.luminous_length_m, p.luminous_width_m, p.luminous_height_m
+                ));
+            });
+            for w in &p.warnings {
+                ui.colored_label(Color32::from_rgb(230, 170, 40), format!("⚠ {w}"));
+            }
+            ui.add_space(6.0);
+            crate::polar::polar_plot(ui, p);
+            egui::CollapsingHeader::new("All file metadata").show(ui, |ui| {
+                for (k, v) in &p.metadata {
+                    ui.label(format!("{k}: {v}"));
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if let Some(a) = self.active_group
+                    && let Some(g) = self.groups.get_mut(a)
+                    && g.luminaire != self.selected
+                    && ui.button(format!("Use in {}", g.name)).clicked()
+                {
+                    g.luminaire = self.selected;
+                }
+                if ui.button("New group with this luminaire").clicked() {
+                    let name = format!("Group {}", self.groups.len() + 1);
+                    self.groups.push(LuminaireGroup::individual(&name, self.selected, self.room.height));
+                    self.active_group = Some(self.groups.len() - 1);
+                    self.open_group = self.active_group;
+                    self.plan_tool = PlanTool::Place;
+                }
+            });
+        });
+    }
+
+    fn project_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Room");
+        crate::room::shape_inputs(ui, &mut self.room);
+        if let Some(e) = &self.outline_error {
+            ui.colored_label(Color32::from_rgb(220, 80, 80), format!("⚠ Outline not used: {e}"));
+        }
+        egui::Grid::new("room").num_columns(2).show(ui, |ui| {
+            let r = &mut self.room;
+            num(ui, "Ceiling height (m)", &mut r.height, 1.0..=50.0);
+            num(ui, "Workplane height (m)", &mut r.workplane, 0.0..=10.0);
+            num(ui, "Border (m)", &mut r.margin, 0.0..=10.0);
+            ui.label("Grid spacing");
+            ui.checkbox(&mut r.auto_spacing, "EN 12464-1 auto");
+            ui.end_row();
+            if !r.auto_spacing {
+                num(ui, "Spacing (m)", &mut r.spacing, 0.05..=10.0);
+            }
+            num(ui, "Maintenance factor", &mut r.maintenance_factor, 0.1..=1.0);
+        });
+
+        ui.separator();
+        ui.heading("Surfaces");
+        ui.checkbox(&mut self.room.interreflections, "Include reflected light");
+        ui.add_enabled_ui(self.room.interreflections, |ui| {
+            egui::Grid::new("reflectances").num_columns(2).show(ui, |ui| {
+                let r = &mut self.room;
+                pct(ui, "Ceiling reflectance", &mut r.ceiling_reflectance);
+                pct(ui, "Wall reflectance", &mut r.wall_reflectance);
+                pct(ui, "Floor reflectance", &mut r.floor_reflectance);
+            });
+        });
+
+        ui.separator();
+        ui.heading("Furniture");
+        let (min, max) = bounds(&self.outline);
+        let centre = if self.outline.is_empty() { DVec2::new(1.0, 1.0) } else { (min + max) * 0.5 };
+        crate::room::furniture_panel(ui, &mut self.room.furniture, &mut self.open_furniture, centre);
+
+        ui.separator();
+        ui.heading("Windows and daylight");
+        crate::openings::openings_panel(ui, &mut self.room, &self.outline, &mut self.open_opening, centre);
+        if let Some(d) = &self.daylight {
+            let s = &d.grid.stats;
+            egui::Grid::new("daylight_results").num_columns(2).striped(true).show(ui, |ui| {
+                for (k, v) in [
+                    ("Average daylight factor", format!("{:.2} %", s.avg)),
+                    ("D min", format!("{:.2} %", s.min)),
+                    ("D over half the area", format!("{:.2} %", d.over_half)),
+                    ("U₀ = Dmin/Davg", format!("{:.2}", s.u0)),
+                ] {
+                    ui.label(k);
+                    ui.label(RichText::new(v).monospace());
+                    ui.end_row();
+                }
+            });
+            let rooflights_only = self.room.openings.iter().all(|o| o.kind == crate::openings::OpeningKind::Rooflight);
+            let checks = crate::openings::en17037(&self.room.daylight, d, rooflights_only);
+            let met = checks.iter().filter(|c| c.met()).count();
+            let colour = if met == checks.len() { Color32::from_rgb(40, 150, 70) } else { Color32::from_rgb(210, 60, 50) };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("EN 17037 {}: {met} of {} met", self.room.daylight.level.name(), checks.len()))
+                        .color(colour)
+                        .strong(),
+                );
+                if ui.small_button("Details").clicked() {
+                    self.tab = Tab::Results;
+                }
+            });
+        }
+
+        ui.separator();
+        ui.heading("Task areas and grids");
+        crate::areas::areas_panel(ui, &mut self.room.areas, &mut self.open_area, &self.room.furniture, centre, self.room.workplane);
+
+        ui.separator();
+        ui.heading("Luminaires in the room");
+        let names: Vec<String> = self.library.iter().map(|e| e.photometry.display_name()).collect();
+        let default_luminaire = self.selected.or((!self.library.is_empty()).then_some(0));
+        crate::groups::groups_panel(
+            ui,
+            &mut self.groups,
+            &mut self.active_group,
+            &mut self.open_group,
+            PanelContext { names: &names, outline: &self.outline, room_height: self.room.height, default_luminaire },
+        );
+        ui.separator();
+        ui.heading(if self.room.interreflections { "Results: workplane" } else { "Results: direct only" });
+        match &self.result {
+            Some(r) => {
+                egui::Grid::new("results").num_columns(2).striped(true).show(ui, |ui| {
+                    let s = &r.stats;
+                    for (k, v) in [
+                        ("Ē average", format!("{:.0} lx", s.avg)),
+                        ("E min", format!("{:.0} lx", s.min)),
+                        ("E max", format!("{:.0} lx", s.max)),
+                        ("U₀ = Emin/Ē", format!("{:.2}", s.u0)),
+                        ("Emin/Emax", format!("{:.2}", s.ud)),
+                        ("Points", r.stats.count.to_string()),
+                        ("Luminaires", self.luminaires.len().to_string()),
+                    ] {
+                        ui.label(k);
+                        ui.label(RichText::new(v).monospace());
+                        ui.end_row();
+                    }
+                });
+                let watts: f64 = self.luminaires.iter().filter_map(|l| l.photometry.input_watts.map(|w| w * l.dimming)).sum();
+                if watts > 0.0 {
+                    ui.label(format!("Power density: {:.2} W/m² over {:.1} m²", watts / self.floor_area, self.floor_area));
+                }
+                if let Some(s) = self.surfaces {
+                    ui.add_space(4.0);
+                    egui::Grid::new("surface_results").num_columns(2).striped(true).show(ui, |ui| {
+                        let rows = [
+                            ("Ē direct component", self.direct_avg, None),
+                            ("Ē walls", s.walls, Some(crate::results::requirement(self).walls)),
+                            ("Ē ceiling", s.ceiling, Some(crate::results::requirement(self).ceiling)),
+                            ("Ē floor", s.floor, None),
+                        ];
+                        for (k, v, min) in rows {
+                            ui.label(k);
+                            let text = RichText::new(format!("{v:.0} lx")).monospace();
+                            match min {
+                                Some(m) if v < m => {
+                                    ui.colored_label(Color32::from_rgb(230, 170, 40), text)
+                                        .on_hover_text(format!("The chosen requirement is at least {m:.0} lx"));
+                                }
+                                _ => {
+                                    ui.label(text);
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    });
+                } else {
+                    ui.label(RichText::new("Reflected light is switched off.").weak().small());
+                }
+                if let Some((met, made)) = crate::results::compliance_summary(self) {
+                    let colour = if met == made { Color32::from_rgb(40, 150, 70) } else { Color32::from_rgb(210, 60, 50) };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("EN 12464-1: {met} of {made} checks met")).color(colour).strong());
+                        if ui.small_button("Details").clicked() {
+                            self.tab = Tab::Results;
+                        }
+                    });
+                    if let Some(w) = self.more.as_ref().and_then(|m| m.worst_ugr).and_then(|p| p.ugr.value()) {
+                        ui.label(format!("Highest UGR {w:.1}"));
+                    }
+                }
+                let quality = if self.last_inputs.as_ref().is_some_and(|i| i.2) { "draft, " } else { "" };
+                ui.label(RichText::new(format!("Maintained values · {quality}calculated in {:.0} ms", self.calc_ms)).weak().small());
+            }
+            None => {
+                ui.label(RichText::new("Import a luminaire to calculate.").weak());
+            }
+        }
+        ui.checkbox(&mut self.show_values, "Show values on plan");
+
+        ui.separator();
+        egui::CollapsingHeader::new(format!("Import log ({})", self.log.len())).show(ui, |ui| {
+            for (ok, msg) in self.log.iter().rev().take(50) {
+                let colour = if *ok { ui.visuals().text_color() } else { Color32::from_rgb(220, 80, 80) };
+                ui.colored_label(colour, msg);
+            }
+        });
+    }
+}
+
+impl eframe::App for RGLightApp {
+    fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = root.ctx().clone();
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect()
+        });
+        if !dropped.is_empty() {
+            self.import(dropped);
+        }
+        // Closing the window waits for an answer about unsaved changes.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.close_confirmed && self.is_modified() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.unsaved_error = None;
+            self.leaving = Some(Leave::Close);
+        }
+        if self.leaving.is_none() {
+            self.shortcuts(&ctx);
+        }
+        self.recalculate_if_needed();
+        let star = if self.is_modified() { "*" } else { "" };
+        let title = match &self.project_path {
+            Some(p) => format!("{star}{} - RGLight", file_name(p)),
+            None => format!("{star}Untitled - RGLight"),
+        };
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+
+        egui::Panel::top("menu").show(root, |ui| self.menu_bar(ui));
+        egui::Panel::left("library").default_size(330.0).show(root, |ui| self.library_panel(ui));
+        egui::Panel::right("project").default_size(300.0).show(root, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| self.project_panel(ui));
+        });
+        egui::CentralPanel::default().show(root, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Plan, "Plan");
+                ui.selectable_value(&mut self.tab, Tab::View3d, "3D");
+                ui.selectable_value(&mut self.tab, Tab::Results, "Results");
+                if self.daylight.is_some() && self.tab != Tab::Results {
+                    ui.separator();
+                    ui.label("Show");
+                    ui.selectable_value(&mut self.show_daylight, false, "Electric light (lx)");
+                    ui.selectable_value(&mut self.show_daylight, true, "Daylight factor (%)");
+                }
+            });
+            ui.separator();
+            match self.tab {
+                Tab::Plan => crate::plan::plan_view(ui, self),
+                Tab::View3d => crate::view3d::view_3d(ui, self, frame),
+                Tab::Results => crate::results::results_view(ui, self),
+            }
+        });
+
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop_overlay")));
+            let rect = ctx.content_rect();
+            painter.rect_filled(rect, 0.0, Color32::from_black_alpha(160));
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Drop IES / EULUMDAT files to import",
+                egui::FontId::proportional(28.0), Color32::WHITE);
+        }
+
+        egui::Window::new("About RGLight").open(&mut self.show_about).collapsible(false).show(&ctx, |ui| {
+            ui.label(format!("RGLight {}", env!("CARGO_PKG_VERSION")));
+            ui.label("Free, open-source lighting design for Windows, macOS and Linux.");
+            ui.label("Licensed under MIT OR Apache-2.0: free to use, share and modify, commercially or not.");
+            ui.label("Import photometric files (IES LM-63 and EULUMDAT) from any manufacturer, with no account, registration or catalogue lock-in.");
+        });
+
+        self.unsaved_dialog(&ctx);
+        if self.close_confirmed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        // An edit counts as one undo step once it settles: mouse released, text field left.
+        let busy = ctx.input(|i| i.pointer.any_down())
+            || ctx.text_edit_focused()
+            || self.dragging.is_some()
+            || self.area_draft.is_some();
+        self.history.track(&self.room, &self.groups, &self.library, busy);
+    }
+}
+
+const UNDO: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Z);
+const REDO: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT), egui::Key::Z);
+const REDO_ALT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Y);
+const SAVE: egui::KeyboardShortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S);
+
+pub(crate) fn num(ui: &mut egui::Ui, label: &str, v: &mut f64, range: std::ops::RangeInclusive<f64>) {
+    ui.label(label);
+    ui.add(egui::DragValue::new(v).range(range).speed(0.05).max_decimals(2));
+    ui.end_row();
+}
+
+pub(crate) fn pct(ui: &mut egui::Ui, label: &str, v: &mut f64) {
+    ui.label(label);
+    let mut percent = *v * 100.0;
+    if ui.add(egui::DragValue::new(&mut percent).range(0.0..=95.0).speed(0.5).suffix(" %").max_decimals(0)).changed() {
+        *v = percent / 100.0;
+    }
+    ui.end_row();
+}
+
+/// Read a photometric file, keeping its decoded text for embedding in projects.
+fn read_photometry(path: &Path) -> Result<(Photometry, String), String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let text = decode_text(&bytes);
+    let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+    let parsed = match ext.as_deref() {
+        Some("ies") => parse_ies(&text),
+        Some("ldt" | "eul") => parse_eulumdat(&text),
+        _ => Photometry::from_text(&text),
+    };
+    parsed.map(|p| (p, text)).map_err(|e| e.to_string())
+}
+
+/// Bounding box of an outline (min, max).
+pub fn bounds(outline: &[DVec2]) -> (DVec2, DVec2) {
+    if outline.is_empty() {
+        return (DVec2::ZERO, DVec2::ZERO);
+    }
+    outline.iter().fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |(lo, hi), &p| (lo.min(p), hi.max(p)))
+}
+
+fn is_project(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION) || e.eq_ignore_ascii_case(OLD_EXTENSION))
+}
+
+fn is_photometric(p: &Path) -> bool {
+    matches!(
+        p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
+        Some("ies" | "ldt" | "eul")
+    )
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn type_name(t: PhotometricType) -> &'static str {
+    match t {
+        PhotometricType::C => "Type C",
+        PhotometricType::B => "Type B",
+        PhotometricType::A => "Type A",
+    }
+}
+
+fn symmetry_name(s: Symmetry) -> &'static str {
+    match s {
+        Symmetry::Rotational => "rotationally symmetric",
+        Symmetry::Quadrant => "quadrant symmetric",
+        Symmetry::Bilateral0_180 => "symmetric about C0–C180",
+        Symmetry::Bilateral90_270 => "symmetric about C90–C270",
+        Symmetry::None => "no symmetry",
+    }
+}

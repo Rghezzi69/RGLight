@@ -1,0 +1,9 @@
+[package]
+name = "photometry"
+description = "Tolerant parsers for IES LM-63 and EULUMDAT photometric files, with candela interpolation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = "2"

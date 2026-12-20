@@ -1,0 +1,11 @@
+[package]
+name = "calc"
+description = "Lighting calculations: direct illuminance on calculation grids"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+photometry = { path = "../photometry" }
+glam = "0.30"
+rayon = "1"

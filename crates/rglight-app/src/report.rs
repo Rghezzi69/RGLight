@@ -1,0 +1,987 @@
+//! PDF report: cover with key results, project data and luminaire schedule,
+//! the plan with false-colour illuminance, result tables with the EN 12464-1
+//! check, a data sheet per luminaire type, and the calculation notes.
+//!
+//! Pages are first laid out as a list of simple drawing operations (text and
+//! paths, in points from the top-left corner of an A4 page), which keeps the
+//! layout testable, then written with krilla. Everything is vector: the plan
+//! and polar curves stay sharp at any zoom. Text uses the Ubuntu font that egui
+//! already ships (Ubuntu Font Licence, which allows embedding).
+
+use crate::app::{bounds, RGLightApp};
+use crate::areas::{AreaKind, Plane};
+use crate::groups::Arrangement;
+use crate::openings::{en17037, OpeningKind};
+use crate::standards::{self, Outcome};
+use calc::metrics::Ugr;
+use glam::DVec2;
+use photometry::Photometry;
+
+const W: f32 = 595.28;
+const H: f32 = 841.89;
+const MARGIN: f32 = 50.0;
+const BOTTOM: f32 = H - 60.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rgb(pub u8, pub u8, pub u8);
+
+const BLACK: Rgb = Rgb(20, 20, 20);
+const GREY: Rgb = Rgb(110, 110, 110);
+const LIGHT: Rgb = Rgb(235, 235, 235);
+const ACCENT: Rgb = Rgb(30, 90, 160);
+const PASS: Rgb = Rgb(30, 130, 60);
+const FAIL: Rgb = Rgb(190, 40, 40);
+
+#[derive(Clone, Debug)]
+pub enum Op {
+    Text { x: f32, y: f32, size: f32, text: String, colour: Rgb },
+    Path { pts: Vec<(f32, f32)>, closed: bool, fill: Option<Rgb>, stroke: Option<(Rgb, f32, bool)> },
+}
+
+/// Text widths from the font's advance widths.
+struct Metrics {
+    face: ttf_parser::Face<'static>,
+}
+
+impl Metrics {
+    fn new() -> Self {
+        Self { face: ttf_parser::Face::parse(epaint_default_fonts::UBUNTU_LIGHT, 0).expect("bundled font") }
+    }
+
+    fn width(&self, s: &str, size: f32) -> f32 {
+        let upem = self.face.units_per_em() as f32;
+        s.chars()
+            .map(|c| self.face.glyph_index(c).and_then(|g| self.face.glyph_hor_advance(g)).unwrap_or(500) as f32)
+            .sum::<f32>()
+            * size
+            / upem
+    }
+
+    /// Replace characters the font lacks with plain equivalents.
+    fn clean(&self, s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            if self.face.glyph_index(c).is_some() || c == ' ' {
+                out.push(c);
+                continue;
+            }
+            out.push_str(match c {
+                '₀' => "0",
+                '≥' => ">=",
+                '≤' => "<=",
+                '✓' | '✔' => "OK",
+                '✗' | '✘' => "X",
+                '—' | '–' => "-",
+                '⚠' => "!",
+                _ => "?",
+            });
+        }
+        out
+    }
+}
+
+/// A report being laid out, page by page.
+pub struct Report {
+    pub pages: Vec<Vec<Op>>,
+    y: f32,
+    m: Metrics,
+    title: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Align {
+    Left,
+    Right,
+}
+
+struct Col {
+    header: &'static str,
+    width: f32,
+    align: Align,
+}
+
+fn col(header: &'static str, width: f32, align: Align) -> Col {
+    Col { header, width, align }
+}
+
+/// A table cell: text and optional colour.
+type Cell = (String, Option<Rgb>);
+
+fn cell(s: impl Into<String>) -> Cell {
+    (s.into(), None)
+}
+
+impl Report {
+    fn new(title: &str) -> Self {
+        Self { pages: Vec::new(), y: MARGIN, m: Metrics::new(), title: title.to_string() }
+    }
+
+    fn page(&mut self) {
+        self.pages.push(Vec::new());
+        self.y = MARGIN;
+    }
+
+    fn ops(&mut self) -> &mut Vec<Op> {
+        if self.pages.is_empty() {
+            self.pages.push(Vec::new());
+        }
+        self.pages.last_mut().unwrap()
+    }
+
+    /// Start a new page unless `h` more points fit on this one.
+    fn ensure(&mut self, h: f32) {
+        if self.pages.is_empty() || self.y + h > BOTTOM {
+            self.page();
+        }
+    }
+
+    fn text(&mut self, x: f32, y: f32, size: f32, s: &str, colour: Rgb) {
+        let text = self.m.clean(s);
+        self.ops().push(Op::Text { x, y, size, text, colour });
+    }
+
+    fn text_right(&mut self, right: f32, y: f32, size: f32, s: &str, colour: Rgb) {
+        let w = self.m.width(&self.m.clean(s), size);
+        self.text(right - w, y, size, s, colour);
+    }
+
+    fn path(&mut self, pts: Vec<(f32, f32)>, closed: bool, fill: Option<Rgb>, stroke: Option<(Rgb, f32, bool)>) {
+        if pts.len() >= 2 {
+            self.ops().push(Op::Path { pts, closed, fill, stroke });
+        }
+    }
+
+    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, fill: Option<Rgb>, stroke: Option<(Rgb, f32, bool)>) {
+        self.path(vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)], true, fill, stroke);
+    }
+
+    fn heading(&mut self, s: &str) {
+        self.ensure(60.0);
+        self.y += 8.0;
+        self.text(MARGIN, self.y + 16.0, 16.0, s, ACCENT);
+        self.y += 24.0;
+        self.path(vec![(MARGIN, self.y), (W - MARGIN, self.y)], false, None, Some((ACCENT, 0.8, false)));
+        self.y += 12.0;
+    }
+
+    fn subheading(&mut self, s: &str) {
+        self.ensure(40.0);
+        self.y += 4.0;
+        self.text(MARGIN, self.y + 11.0, 11.5, s, BLACK);
+        self.y += 18.0;
+    }
+
+    /// Wrapped paragraph across the text width.
+    fn para(&mut self, s: &str, size: f32, colour: Rgb) {
+        let width = W - 2.0 * MARGIN;
+        let line_h = size * 1.35;
+        let mut line = String::new();
+        let mut lines = Vec::new();
+        for word in s.split_whitespace() {
+            let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            if self.m.width(&candidate, size) > width && !line.is_empty() {
+                lines.push(std::mem::replace(&mut line, word.to_string()));
+            } else {
+                line = candidate;
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        for l in lines {
+            self.ensure(line_h);
+            self.text(MARGIN, self.y + size, size, &l, colour);
+            self.y += line_h;
+        }
+        self.y += size * 0.5;
+    }
+
+    /// A table with a shaded header row; it continues on the next page if needed.
+    fn table(&mut self, cols: &[Col], rows: &[Vec<Cell>]) {
+        let size = 8.5;
+        let row_h = 15.0;
+        let header = |r: &mut Report| {
+            r.rect(MARGIN, r.y, cols.iter().map(|c| c.width).sum(), row_h, Some(LIGHT), None);
+            let mut x = MARGIN;
+            for c in cols {
+                match c.align {
+                    Align::Left => r.text(x + 4.0, r.y + 10.5, size, c.header, GREY),
+                    Align::Right => r.text_right(x + c.width - 4.0, r.y + 10.5, size, c.header, GREY),
+                }
+                x += c.width;
+            }
+            r.y += row_h;
+        };
+        self.ensure(row_h * 3.0);
+        header(self);
+        for row in rows {
+            if self.y + row_h > BOTTOM {
+                self.page();
+                header(self);
+            }
+            let mut x = MARGIN;
+            for (c, (text, colour)) in cols.iter().zip(row) {
+                let colour = colour.unwrap_or(BLACK);
+                // Shorten text that would run into the next column.
+                let mut t = self.m.clean(text);
+                while t.chars().count() > 1 && self.m.width(&t, size) > c.width - 8.0 {
+                    t.pop();
+                }
+                match c.align {
+                    Align::Left => self.text(x + 4.0, self.y + 10.5, size, &t, colour),
+                    Align::Right => self.text_right(x + c.width - 4.0, self.y + 10.5, size, &t, colour),
+                }
+                x += c.width;
+            }
+            self.y += row_h;
+            let total: f32 = cols.iter().map(|c| c.width).sum();
+            self.path(vec![(MARGIN, self.y), (MARGIN + total, self.y)], false, None, Some((LIGHT, 0.5, false)));
+        }
+        self.y += 10.0;
+    }
+
+    /// Label / value pairs in two columns.
+    fn pairs(&mut self, rows: &[(&str, String)]) {
+        let rows: Vec<Vec<Cell>> = rows.iter().map(|(k, v)| vec![(k.to_string(), Some(GREY)), cell(v.clone())]).collect();
+        let size = 9.0;
+        for row in &rows {
+            self.ensure(14.0);
+            self.text(MARGIN, self.y + 10.0, size, &row[0].0, GREY);
+            self.text(MARGIN + 170.0, self.y + 10.0, size, &row[1].0, BLACK);
+            self.y += 14.0;
+        }
+        self.y += 6.0;
+    }
+
+    /// Page footers ("title · page n of N") once all pages exist.
+    fn footers(&mut self) {
+        let n = self.pages.len();
+        for k in 0..n {
+            let left = format!("{} · RGLight {}", self.title, env!("CARGO_PKG_VERSION"));
+            let right = format!("Page {} of {n}", k + 1);
+            let lw = self.m.clean(&left);
+            let rw = self.m.width(&self.m.clean(&right), 8.0);
+            let page = &mut self.pages[k];
+            page.push(Op::Path { pts: vec![(MARGIN, H - 40.0), (W - MARGIN, H - 40.0)], closed: false, fill: None, stroke: Some((LIGHT, 0.6, false)) });
+            page.push(Op::Text { x: MARGIN, y: H - 28.0, size: 8.0, text: lw, colour: GREY });
+            page.push(Op::Text { x: W - MARGIN - rw, y: H - 28.0, size: 8.0, text: self.m.clean(&right), colour: GREY });
+        }
+    }
+}
+
+/// Lay out the whole report for the current project and results.
+pub fn layout(app: &RGLightApp, project_name: &str, date: &str) -> Report {
+    let mut r = Report::new(project_name);
+    cover(&mut r, app, project_name, date);
+    project_data(&mut r, app);
+    if app.result.is_some() {
+        plan_page(&mut r, app, false);
+        results(&mut r, app);
+    }
+    if app.daylight.is_some() {
+        plan_page(&mut r, app, true);
+        daylight_results(&mut r, app);
+    }
+    datasheets(&mut r, app);
+    notes(&mut r, app);
+    r.footers();
+    r
+}
+
+/// Write the report as PDF bytes.
+pub fn build(app: &RGLightApp, project_name: &str, date: &str) -> Result<Vec<u8>, String> {
+    to_pdf(&layout(app, project_name, date), project_name)
+}
+
+fn to_pdf(r: &Report, title: &str) -> Result<Vec<u8>, String> {
+    use krilla::color::rgb;
+    use krilla::geom::{PathBuilder, Point};
+    use krilla::page::PageSettings;
+    use krilla::paint::{Fill, Stroke, StrokeDash};
+    use krilla::text::{Font, TextDirection};
+    let font = Font::new(krilla::Data::from(epaint_default_fonts::UBUNTU_LIGHT), 0).ok_or("could not load the report font")?;
+    let mut doc = krilla::Document::new();
+    doc.set_metadata(
+        krilla::metadata::Metadata::new()
+            .title(title.to_string())
+            .creator(format!("RGLight {}", env!("CARGO_PKG_VERSION"))),
+    );
+    let paint = |c: Rgb| -> krilla::paint::Paint { rgb::Color::new(c.0, c.1, c.2).into() };
+    for ops in &r.pages {
+        let mut page = doc.start_page_with(PageSettings::from_wh(W, H).ok_or("bad page size")?);
+        let mut s = page.surface();
+        for op in ops {
+            match op {
+                Op::Text { x, y, size, text, colour } => {
+                    s.set_stroke(None);
+                    s.set_fill(Some(Fill { paint: paint(*colour), ..Fill::default() }));
+                    s.draw_text(Point::from_xy(*x, *y), font.clone(), *size, text, false, TextDirection::Auto);
+                }
+                Op::Path { pts, closed, fill, stroke } => {
+                    let mut pb = PathBuilder::new();
+                    pb.move_to(pts[0].0, pts[0].1);
+                    for p in &pts[1..] {
+                        pb.line_to(p.0, p.1);
+                    }
+                    if *closed {
+                        pb.close();
+                    }
+                    let Some(path) = pb.finish() else { continue };
+                    s.set_fill(fill.map(|c| Fill { paint: paint(c), ..Fill::default() }));
+                    s.set_stroke(stroke.map(|(c, w, dashed)| Stroke {
+                        paint: paint(c),
+                        width: w,
+                        dash: dashed.then(|| StrokeDash { array: vec![3.0, 2.0], offset: 0.0 }),
+                        ..Stroke::default()
+                    }));
+                    s.draw_path(&path);
+                }
+            }
+        }
+        s.finish();
+        page.finish();
+    }
+    doc.finish().map_err(|e| format!("could not write the PDF: {e:?}"))
+}
+
+// ---------------------------------------------------------------- sections
+
+fn cover(r: &mut Report, app: &RGLightApp, name: &str, date: &str) {
+    r.page();
+    r.rect(0.0, 0.0, W, 8.0, Some(ACCENT), None);
+    r.text(MARGIN, 150.0, 12.0, "LIGHTING DESIGN REPORT", ACCENT);
+    r.text(MARGIN, 185.0, 26.0, name, BLACK);
+    r.text(MARGIN, 210.0, 11.0, &format!("{} · {date}", standards::task_label(&app.room.task)), GREY);
+    r.y = 250.0;
+
+    // Key results.
+    let lum_count = app.luminaires.len();
+    let mut rows: Vec<(&str, String)> = Vec::new();
+    rows.push(("Room", format!("{:.1} m² floor, {:.2} m high", app.floor_area, app.room.height)));
+    rows.push(("Luminaires", format!("{lum_count} in {} group(s)", app.groups.iter().filter(|g| g.enabled).count())));
+    if let Some(res) = &app.result {
+        rows.push(("Workplane Ē", format!("{:.0} lx (U₀ {:.2}, Emin {:.0} lx)", res.stats.avg, res.stats.u0, res.stats.min)));
+    }
+    if let Some(w) = watts(app) {
+        rows.push(("Power", format!("{w:.0} W, {:.2} W/m²", w / app.floor_area.max(1e-9))));
+    }
+    if let Some(u) = app.more.as_ref().and_then(|m| m.worst_ugr.as_ref()).and_then(|u| u.ugr.value()) {
+        rows.push(("Highest UGR", format!("{u:.1}")));
+    }
+    if let Some(d) = &app.daylight {
+        rows.push(("Daylight factor", format!("average {:.2} %, {:.2} % over half the area", d.grid.stats.avg, d.over_half)));
+    }
+    r.subheading("Summary");
+    r.pairs(&rows);
+
+    if app.result.is_some() {
+        let checks = standards::check(&crate::results::requirement(app), &crate::results::achieved(app));
+        let met = checks.iter().filter(|c| c.outcome == Outcome::Pass).count();
+        let made = checks.iter().filter(|c| c.outcome != Outcome::Unknown).count();
+        let ok = met == made;
+        let colour = if ok { PASS } else { FAIL };
+        r.y += 6.0;
+        r.rect(MARGIN, r.y, W - 2.0 * MARGIN, 40.0, None, Some((colour, 1.2, false)));
+        let verdict = if ok { "All EN 12464-1 checks met" } else { "Not all EN 12464-1 checks are met" };
+        r.text(MARGIN + 12.0, r.y + 17.0, 12.0, verdict, colour);
+        r.text(MARGIN + 12.0, r.y + 32.0, 9.0, &format!("{met} of {made} requirements met · details on the results page"), GREY);
+        r.y += 52.0;
+    }
+    r.para(
+        "Calculated with RGLight, free and open-source lighting design software. Results are maintained \
+         values (including the maintenance factor) unless stated otherwise.",
+        8.5,
+        GREY,
+    );
+}
+
+fn project_data(r: &mut Report, app: &RGLightApp) {
+    r.page();
+    r.heading("Project data");
+    let room = &app.room;
+    let (lo, hi) = bounds(&app.outline);
+    let shape = match room.shape {
+        crate::room::RoomShape::Rectangle => "Rectangular",
+        crate::room::RoomShape::LShape => "L-shaped",
+        crate::room::RoomShape::Custom => "Custom outline",
+    };
+    r.subheading("Room");
+    r.pairs(&[
+        ("Shape", format!("{shape}, {:.2} × {:.2} m overall", hi.x - lo.x, hi.y - lo.y)),
+        ("Floor area", format!("{:.1} m²", app.floor_area)),
+        ("Ceiling height", format!("{:.2} m", room.height)),
+        ("Workplane height", format!("{:.2} m, {:.2} m border", room.workplane, room.margin)),
+        ("Reflectances", format!(
+            "ceiling {:.0} %, walls {:.0} %, floor {:.0} %",
+            room.ceiling_reflectance * 100.0,
+            room.wall_reflectance * 100.0,
+            room.floor_reflectance * 100.0
+        )),
+        ("Maintenance factor", format!("{:.2}", room.maintenance_factor)),
+        ("Reflected light", if room.interreflections { "included (radiosity)".into() } else { "not included (direct light only)".into() }),
+        ("Room type / task", standards::task_label(&room.task)),
+        ("Furniture", format!("{} item(s)", room.furniture.len())),
+    ]);
+
+    if !room.openings.is_empty() {
+        r.subheading("Windows and rooflights");
+        let rows: Vec<Vec<Cell>> = room
+            .openings
+            .iter()
+            .enumerate()
+            .map(|(k, o)| {
+                let (place, size) = match o.kind {
+                    OpeningKind::Window => (
+                        format!("wall {}, {:.2} m from its start", o.wall + 1, o.offset),
+                        format!("{:.2} × {:.2} m, sill {:.2} m", o.width, o.height, o.sill),
+                    ),
+                    OpeningKind::Rooflight => (
+                        format!("ceiling at ({:.2}, {:.2})", o.x, o.y),
+                        format!("{:.2} × {:.2} m", o.length, o.depth),
+                    ),
+                };
+                let glazing = if o.glazed {
+                    format!("τv {:.0} % × frame {:.0} % × dirt {:.0} %", o.transmittance * 100.0, o.frame_factor * 100.0, o.dirt_factor * 100.0)
+                } else {
+                    "unglazed".into()
+                };
+                vec![cell(format!("{} {}", o.name, k + 1)), cell(place), cell(size), cell(glazing)]
+            })
+            .collect();
+        r.table(
+            &[col("Opening", 80.0, Align::Left), col("Where", 140.0, Align::Left), col("Size", 125.0, Align::Left), col("Glazing", 150.0, Align::Left)],
+            &rows,
+        );
+    }
+
+    r.subheading("Luminaire schedule");
+    let mut rows = Vec::new();
+    let mut total_w = 0.0;
+    for (gi, g) in app.groups.iter().enumerate() {
+        let count = app.luminaire_source.iter().filter(|(s, _)| *s == gi).count();
+        let ph = g.luminaire.and_then(|i| app.library.get(i)).map(|e| &e.photometry);
+        let name = ph.map_or("— none —".into(), |p| p.display_name());
+        let flux = ph.map(|p| p.integrated_flux() * g.dimming);
+        let power = ph.and_then(|p| p.input_watts).map(|w| w * g.dimming);
+        total_w += power.unwrap_or(0.0) * count as f64;
+        let kind = match g.arrangement {
+            Arrangement::Array => format!("{} × {} array", g.rows, g.cols),
+            Arrangement::Individual => "placed".into(),
+        };
+        let state = if g.enabled { String::new() } else { " (off)".into() };
+        rows.push(vec![
+            cell(format!("{}{state}", g.name)),
+            cell(name),
+            cell(kind),
+            cell(count.to_string()),
+            cell(flux.map_or("–".into(), |f| format!("{f:.0}"))),
+            cell(power.map_or("–".into(), |w| format!("{w:.1}"))),
+            cell(format!("{:.2}", g.mounting_height)),
+        ]);
+    }
+    r.table(
+        &[
+            col("Group", 85.0, Align::Left),
+            col("Luminaire", 130.0, Align::Left),
+            col("Layout", 70.0, Align::Left),
+            col("Qty", 35.0, Align::Right),
+            col("lm each", 55.0, Align::Right),
+            col("W each", 55.0, Align::Right),
+            col("Height m", 65.0, Align::Right),
+        ],
+        &rows,
+    );
+    if total_w > 0.0 {
+        r.para(
+            &format!(
+                "Total installed power {total_w:.0} W over {:.1} m² = {:.2} W/m². Flux and power include dimming.",
+                app.floor_area,
+                total_w / app.floor_area.max(1e-9)
+            ),
+            9.0,
+            BLACK,
+        );
+    }
+}
+
+/// The plan with false colours: maintained illuminance, or with `daylight` the daylight factor.
+fn plan_page(r: &mut Report, app: &RGLightApp, daylight: bool) {
+    r.page();
+    r.heading(if daylight { "Plan: daylight factor on the workplane" } else { "Plan: illuminance on the workplane" });
+    let shown = if daylight { app.daylight.as_ref().map(|d| &d.grid) } else { app.result.as_ref() };
+    let (unit, decimals) = if daylight { ("%", 1) } else { ("lx", 0) };
+    if app.outline.len() < 3 {
+        r.para("No room outline.", 9.0, GREY);
+        return;
+    }
+    let (min, max) = bounds(&app.outline);
+    let span = max - min;
+    let (box_x, box_y, box_w, box_h) = (MARGIN + 20.0, r.y + 10.0, W - 2.0 * MARGIN - 90.0, 430.0);
+    let s = ((box_w as f64 / span.x).min(box_h as f64 / span.y)) as f32;
+    let (pw, ph) = (span.x as f32 * s, span.y as f32 * s);
+    let ox = box_x + (box_w - pw) / 2.0;
+    let oy = box_y + (box_h - ph) / 2.0;
+    let to = |p: DVec2| (ox + (p.x - min.x) as f32 * s, oy + ph - (p.y - min.y) as f32 * s);
+    let poly = |pts: &[DVec2]| pts.iter().map(|&p| to(p)).collect::<Vec<_>>();
+
+    r.path(poly(&app.outline), true, Some(Rgb(250, 250, 250)), None);
+    let max_lux = shown.map_or(1.0, |res| res.stats.max.max(1e-9));
+    if let Some(res) = shown {
+        let g = &app.grid;
+        let (du, dv) = (g.u / g.nu as f64, g.v / g.nv as f64);
+        let cell_pt = (du.length() as f32 * s).min(dv.length() as f32 * s);
+        for j in 0..res.nv {
+            for i in 0..res.nu {
+                let lux = res.at(i, j);
+                if !lux.is_finite() {
+                    continue;
+                }
+                let c = g.origin + du * i as f64 + dv * j as f64;
+                let corners = [c, c + du, c + du + dv, c + dv].map(|p| p.truncate());
+                let fc = crate::plan::false_colour(lux / max_lux);
+                r.path(poly(&corners), true, Some(Rgb(fc.r(), fc.g(), fc.b())), None);
+                if cell_pt >= 16.0 {
+                    let centre = to((corners[0] + corners[2]) / 2.0);
+                    let t = format!("{lux:.decimals$}");
+                    let size = (cell_pt * 0.3).clamp(4.5, 7.0);
+                    let w = r.m.width(&t, size);
+                    r.text(centre.0 - w / 2.0, centre.1 + size * 0.35, size, &t, BLACK);
+                }
+            }
+        }
+    }
+    for f in &app.room.furniture {
+        r.path(poly(&f.to_calc().footprint()), true, Some(Rgb(150, 140, 130)), Some((Rgb(60, 60, 60), 0.6, false)));
+    }
+    let areas = app.more.as_ref().filter(|m| m.areas.len() == app.room.areas.len()).map(|m| &m.areas);
+    for (k, a) in app.room.areas.iter().enumerate() {
+        let colour = if a.kind == AreaKind::Task { Rgb(225, 110, 15) } else { Rgb(140, 60, 200) };
+        let c = a.corners(0.0);
+        if a.plane == Plane::Vertical {
+            r.path(vec![to(c[0]), to(c[1])], false, None, Some((colour, 1.5, false)));
+        } else {
+            r.path(poly(&c), true, None, Some((colour, 1.0, true)));
+        }
+        let top_left = c.iter().map(|&p| to(p)).fold((f32::MAX, f32::MAX), |m, p| (m.0.min(p.0), m.1.min(p.1)));
+        let label = match areas.and_then(|v| v.get(k)).filter(|_| !daylight) {
+            Some(ar) => format!("{} · {:.0} lx", a.name, ar.result.stats.avg),
+            None => a.name.clone(),
+        };
+        let lw = r.m.width(&r.m.clean(&label), 7.0);
+        r.rect(top_left.0, top_left.1 - 10.0, lw + 4.0, 9.0, Some(Rgb(255, 255, 255)), Some((colour, 0.5, false)));
+        r.text(top_left.0 + 2.0, top_left.1 - 3.0, 7.0, &label, BLACK);
+    }
+    r.path(poly(&app.outline), true, None, Some((BLACK, 1.4, false)));
+    let glass = Rgb(90, 160, 225);
+    for o in &app.room.openings {
+        if let Some((a, b)) = o.wall_segment(&app.outline) {
+            r.path(vec![to(a), to(b)], false, None, Some((Rgb(255, 255, 255), 4.0, false)));
+            r.path(vec![to(a), to(b)], false, None, Some((glass, 2.2, false)));
+        } else if let Some(c) = o.to_calc().roof_corners() {
+            r.path(poly(&c), true, None, Some((glass, 1.0, true)));
+            r.path(vec![to(c[0]), to(c[2])], false, None, Some((glass, 0.5, false)));
+            r.path(vec![to(c[1]), to(c[3])], false, None, Some((glass, 0.5, false)));
+        }
+    }
+    for l in app.luminaires.iter().filter(|_| !daylight) {
+        match crate::plan::symbol_outline(l, 2.5 / s as f64) {
+            Some(o) if (o.iter().map(|p| (*p - l.position.truncate()).length()).fold(0.0, f64::max) as f32 * s) > 3.0 => {
+                r.path(poly(&o), true, Some(Rgb(255, 255, 255)), Some((BLACK, 0.6, false)));
+            }
+            _ => {
+                let c = l.position.truncate();
+                let ring: Vec<DVec2> = (0..16).map(|k| c + DVec2::from_angle(k as f64 * std::f64::consts::TAU / 16.0) * (3.0 / s as f64)).collect();
+                r.path(poly(&ring), true, Some(Rgb(255, 255, 255)), Some((BLACK, 0.6, false)));
+            }
+        }
+    }
+    // Overall dimensions.
+    r.text(ox + pw / 2.0 - 15.0, oy + ph + 14.0, 8.0, &format!("{:.2} m", span.x), GREY);
+    r.text(ox - 42.0, oy + ph / 2.0, 8.0, &format!("{:.2} m", span.y), GREY);
+    // Legend.
+    if shown.is_some() {
+        let (lx, ly, lh) = (W - MARGIN - 40.0, box_y, box_h);
+        let steps = 40;
+        for k in 0..steps {
+            let t0 = k as f32 / steps as f32;
+            let fc = crate::plan::false_colour(t0 as f64 + 0.5 / steps as f64);
+            let y1 = ly + lh * (1.0 - t0);
+            let y0 = ly + lh * (1.0 - t0 - 1.0 / steps as f32);
+            r.rect(lx, y0, 10.0, y1 - y0 + 0.3, Some(Rgb(fc.r(), fc.g(), fc.b())), None);
+        }
+        for k in 0..=4 {
+            let t = k as f32 / 4.0;
+            r.text(lx + 14.0, ly + lh * (1.0 - t) + 3.0, 7.0, &format!("{:.decimals$}", max_lux * t as f64), GREY);
+        }
+        r.text(lx, ly - 6.0, 7.5, unit, GREY);
+    }
+    r.y = box_y + box_h + 30.0;
+    if let Some(res) = app.result.as_ref().filter(|_| !daylight) {
+        let st = &res.stats;
+        r.table(
+            &[col("Workplane", 135.0, Align::Left), col("Ē lx", 65.0, Align::Right), col("Emin lx", 65.0, Align::Right), col("Emax lx", 65.0, Align::Right), col("U₀", 55.0, Align::Right), col("Emin/Emax", 70.0, Align::Right), col("Points", 40.0, Align::Right)],
+            &[vec![
+                cell(format!("{:.2} m, {:.2} m border", app.room.workplane, app.room.margin)),
+                cell(format!("{:.0}", st.avg)),
+                cell(format!("{:.0}", st.min)),
+                cell(format!("{:.0}", st.max)),
+                cell(format!("{:.2}", st.u0)),
+                cell(format!("{:.2}", st.ud)),
+                cell(st.count.to_string()),
+            ]],
+        );
+    }
+}
+
+/// Daylight factor statistics and the EN 17037 check, below the daylight plan.
+fn daylight_results(r: &mut Report, app: &RGLightApp) {
+    let Some(d) = &app.daylight else { return };
+    let inputs = &app.room.daylight;
+    let s = &d.grid.stats;
+    r.table(
+        &[
+            col("Workplane", 120.0, Align::Left),
+            col("Davg %", 55.0, Align::Right),
+            col("Dmin %", 55.0, Align::Right),
+            col("Dmax %", 55.0, Align::Right),
+            col("over 50 %", 65.0, Align::Right),
+            col("over 95 %", 65.0, Align::Right),
+            col("U₀", 45.0, Align::Right),
+        ],
+        &[vec![
+            cell(format!("{:.2} m, {:.2} m border", app.room.workplane, app.room.margin)),
+            cell(format!("{:.2}", s.avg)),
+            cell(format!("{:.2}", s.min)),
+            cell(format!("{:.2}", s.max)),
+            cell(format!("{:.2}", d.over_half)),
+            cell(format!("{:.2}", d.over_95)),
+            cell(format!("{:.2}", s.u0)),
+        ]],
+    );
+    r.para(
+        &format!(
+            "{}, ground reflectance {:.0} %. Direct sunlight is not included. \"over 50 %\": the daylight factor reached or exceeded over half of the points.",
+            inputs.sky_name(),
+            inputs.ground_reflectance * 100.0
+        ),
+        8.5,
+        GREY,
+    );
+    let windows = app.room.openings.iter().filter(|o| o.kind == OpeningKind::Window).count();
+    let checks = en17037(inputs, d, windows == 0);
+    r.ensure(90.0);
+    r.subheading(&format!(
+        "EN 17037 daylight provision, {} level (site median diffuse illuminance {:.0} lx)",
+        inputs.level.name(),
+        inputs.median_external_lx
+    ));
+    let rows: Vec<Vec<Cell>> = checks
+        .iter()
+        .map(|c| {
+            vec![
+                cell(c.name.clone()),
+                cell(format!("{:.2} %", c.needed)),
+                cell(format!("{:.2} %", c.reached)),
+                if c.met() { ("met".into(), Some(PASS)) } else { ("NOT met".into(), Some(FAIL)) },
+            ]
+        })
+        .collect();
+    r.table(
+        &[col("Requirement", 250.0, Align::Left), col("Required", 75.0, Align::Right), col("Achieved", 75.0, Align::Right), col("Result", 70.0, Align::Right)],
+        &rows,
+    );
+}
+
+fn results(r: &mut Report, app: &RGLightApp) {
+    r.page();
+    r.heading("Results");
+    let Some(more) = app.more.as_ref() else {
+        r.para("Detailed results are not available yet: let the calculation finish, then export again.", 9.0, GREY);
+        return;
+    };
+    let stat_row = |name: String, st: &calc::Stats| {
+        vec![cell(name), cell(format!("{:.0}", st.avg)), cell(format!("{:.0}", st.min)), cell(format!("{:.0}", st.max)), cell(format!("{:.2}", st.u0))]
+    };
+    let cols = [col("Surface or area", 215.0, Align::Left), col("Ē lx", 70.0, Align::Right), col("Emin lx", 70.0, Align::Right), col("Emax lx", 70.0, Align::Right), col("U₀", 70.0, Align::Right)];
+    let mut rows = Vec::new();
+    if let Some(res) = &app.result {
+        rows.push(stat_row("Workplane".into(), &res.stats));
+    }
+    rows.push(stat_row("Walls (all)".into(), &more.walls_all));
+    rows.push(stat_row("Ceiling".into(), &more.ceiling.stats));
+    rows.push(stat_row(format!("Cylindrical, {:.2} m", more.eye_height), &more.cylindrical.stats));
+    for (a, ar) in app.room.areas.iter().zip(&more.areas) {
+        let kind = if a.kind == AreaKind::Task { "task area" } else { "grid" };
+        rows.push(stat_row(format!("{} ({kind})", a.name), &ar.result.stats));
+        if let Some(sur) = &ar.surrounding {
+            rows.push(stat_row(format!("   surroundings of {}", a.name), &sur.stats));
+        }
+    }
+    r.subheading("Illuminance (maintained)");
+    r.table(&cols, &rows);
+
+    r.subheading("Glare (UGR)");
+    match more.worst_ugr.as_ref() {
+        Some(u) => {
+            let text = match u.ugr {
+                Ugr::Value(v) => format!(
+                    "Highest UGR {v:.1}, for an observer at x {:.2} m, y {:.2} m (eye {:.2} m) looking {:.0}° (0° = along +x). \
+                     {} observer positions and 4 viewing directions were checked (CIE 117 formula).",
+                    u.eye.x, u.eye.y, u.eye.z, u.view_deg, more.ugr.len() / 4
+                ),
+                Ugr::NoGlareSource => "No luminaire is in the field of view of any observer.".into(),
+                Ugr::NoBackground => "UGR could not be calculated (no background luminance).".into(),
+            };
+            r.para(&text, 9.0, BLACK);
+        }
+        None => r.para("No UGR result.", 9.0, GREY),
+    }
+
+    r.subheading(&format!("EN 12464-1 check: {}", standards::task_label(&app.room.task)));
+    let checks = standards::check(&crate::results::requirement(app), &crate::results::achieved(app));
+    let rows: Vec<Vec<Cell>> = checks
+        .iter()
+        .map(|c| {
+            let (word, colour) = match c.outcome {
+                Outcome::Pass => ("met", PASS),
+                Outcome::Fail => ("NOT met", FAIL),
+                Outcome::Unknown => ("not checked", GREY),
+            };
+            vec![cell(c.name.clone()), cell(c.required.clone()), cell(c.achieved.clone()), (word.into(), Some(colour))]
+        })
+        .collect();
+    r.table(&[col("Requirement", 205.0, Align::Left), col("Required", 95.0, Align::Right), col("Achieved", 95.0, Align::Right), col("Result", 100.0, Align::Right)], &rows);
+}
+
+fn datasheets(r: &mut Report, app: &RGLightApp) {
+    let used: Vec<usize> = {
+        let mut v: Vec<usize> = app.groups.iter().filter(|g| g.enabled).filter_map(|g| g.luminaire).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    for i in used {
+        let Some(entry) = app.library.get(i) else { continue };
+        let p = &entry.photometry;
+        r.page();
+        r.heading(&format!("Luminaire data: {}", p.display_name()));
+        let flux = p.integrated_flux();
+        let mut rows: Vec<(&str, String)> = vec![
+            ("Manufacturer", p.manufacturer.clone()),
+            ("Catalogue number", p.catalog_number.clone()),
+            ("Description", p.luminaire.clone()),
+            ("Photometric file", entry.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()),
+            ("Luminaire flux", format!("{flux:.0} lm")),
+            ("Peak intensity", format!("{:.0} cd", p.max_candela())),
+        ];
+        if let Some(w) = p.input_watts {
+            rows.push(("Input power", format!("{w:.1} W")));
+            if w > 0.0 {
+                rows.push(("Efficacy", format!("{:.0} lm/W", flux / w)));
+            }
+        }
+        rows.push(("Luminous opening", format!("{:.3} × {:.3} m (length × width)", p.luminous_length_m.abs(), p.luminous_width_m.abs())));
+        rows.retain(|(_, v)| !v.trim().is_empty());
+        r.pairs(&rows);
+        r.subheading("Light distribution (cd)");
+        let cy = r.y + 150.0;
+        polar(r, MARGIN + 160.0, cy, 140.0, p);
+        r.y = cy + 165.0;
+    }
+}
+
+/// Polar curve: C0-C180 solid, C90-C270 dashed, nadir down.
+fn polar(r: &mut Report, cx: f32, cy: f32, radius: f32, p: &Photometry) {
+    let max = nice_ceiling(p.max_candela());
+    for k in 1..=4 {
+        let rr = radius * k as f32 / 4.0;
+        let ring: Vec<(f32, f32)> = (0..72).map(|i| {
+            let a = i as f32 * std::f32::consts::TAU / 72.0;
+            (cx + a.cos() * rr, cy + a.sin() * rr)
+        }).collect();
+        r.path(ring, true, None, Some((LIGHT, 0.6, false)));
+        r.text(cx + 3.0, cy - rr - 2.0, 6.5, &format!("{:.0}", max * k as f64 / 4.0), GREY);
+    }
+    for deg in (0..180).step_by(30) {
+        let a = (deg as f32).to_radians();
+        let (dx, dy) = (a.sin() * radius, a.cos() * radius);
+        r.path(vec![(cx - dx, cy - dy), (cx + dx, cy + dy)], false, None, Some((LIGHT, 0.6, false)));
+    }
+    let curve = |right: f64, left: f64| -> Vec<(f32, f32)> {
+        let mut pts = Vec::with_capacity(362);
+        let mut push = |c: f64, g: f64, sign: f64| {
+            let frac = (p.intensity(c, g) / max).clamp(0.0, 1.2) as f32;
+            let a = (g * sign).to_radians() as f32;
+            pts.push((cx + a.sin() * radius * frac, cy + a.cos() * radius * frac));
+        };
+        for g in (0..=180).rev() {
+            push(left, g as f64, -1.0);
+        }
+        for g in 0..=180 {
+            push(right, g as f64, 1.0);
+        }
+        pts
+    };
+    r.path(curve(0.0, 180.0), false, None, Some((Rgb(200, 50, 50), 1.4, false)));
+    r.path(curve(90.0, 270.0), false, None, Some((Rgb(50, 100, 210), 1.4, true)));
+    r.text(cx + radius + 30.0, cy - radius + 10.0, 8.5, "C0 / C180 (solid)", Rgb(200, 50, 50));
+    r.text(cx + radius + 30.0, cy - radius + 24.0, 8.5, "C90 / C270 (dashed)", Rgb(50, 100, 210));
+}
+
+fn notes(r: &mut Report, app: &RGLightApp) {
+    r.ensure(200.0);
+    r.heading("Calculation notes");
+    let method = if app.room.interreflections {
+        "Illuminance is the sum of direct light from each luminaire (from its photometric file) and light reflected \
+         between the room surfaces, furniture included, found with the radiosity method on diffuse surfaces."
+    } else {
+        "Illuminance is direct light only: light reflected from the room surfaces is not included, so results are lower than in practice."
+    };
+    for s in [
+        method,
+        "Each luminaire is a point source with its measured intensity distribution when the point is more than five times its \
+         luminous size away; nearer, its luminous opening is split into small cells so that light close to large luminaires is correct.",
+        "Values are maintained illuminance: initial values multiplied by the maintenance factor given on the project data page.",
+        "The calculation core is checked against analytical test cases modelled on CIE 171:2006 (see VALIDATION.md in the source code).",
+        "Calculation grids use the EN 12464-1 point spacing formula unless a spacing was set by hand. \
+         Points inside furniture are left out.",
+        "UGR uses the CIE 117 formula at observer positions across the room, looking in four directions, for new \
+         luminaires. EN 12464-1 formally uses the tabular UGR method (CIE 190), which can give different values.",
+        "The EN 12464-1 requirement values in RGLight were entered by hand. Check them against your edition of the \
+         standard before relying on this report.",
+    ] {
+        r.para(s, 9.0, BLACK);
+    }
+    if app.daylight.is_some() {
+        for s in [
+            "The daylight factor is the illuminance indoors as a percentage of that on an unobstructed horizontal plane \
+             outdoors under the same overcast sky, without sunlight. It adds light from the sky seen through the openings, \
+             light from the ground outside (a diffuse plane lit by the sky), and light reflected inside the room.",
+            "Openings are taken as having no depth (no window reveals) and there are no outside obstructions. Clear glass \
+             transmits less at oblique angles (Fresnel equations); frame and dirt allowances multiply the transmittance.",
+            "The EN 17037 targets in RGLight were entered by hand, and the site median external diffuse illuminance is \
+             an input: check both against the standard before relying on this report.",
+        ] {
+            r.para(s, 9.0, BLACK);
+        }
+    }
+}
+
+fn watts(app: &RGLightApp) -> Option<f64> {
+    let w: f64 = app.luminaires.iter().filter_map(|l| l.photometry.input_watts.map(|w| w * l.dimming)).sum();
+    (w > 0.0).then_some(w)
+}
+
+fn nice_ceiling(v: f64) -> f64 {
+    if v <= 0.0 {
+        return 1.0;
+    }
+    let mag = 10f64.powf(v.log10().floor());
+    let f = v / mag;
+    [1.0, 2.0, 2.5, 5.0, 10.0].into_iter().find(|n| *n >= f).unwrap_or(10.0) * mag
+}
+
+/// Today's local date as YYYY-MM-DD.
+pub fn today() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_glyphs_are_replaced() {
+        let m = Metrics::new();
+        let s = m.clean("U₀ ≥ 0.60 ✓");
+        assert!(s.chars().all(|c| c == ' ' || m.face.glyph_index(c).is_some()), "{s}");
+        assert!(m.width("Illuminance", 10.0) > 30.0);
+    }
+
+    fn sample_app() -> RGLightApp {
+        let ies = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/LP-DL150_downlight.ies");
+        let mut app = RGLightApp::with_files(vec![ies.into()]);
+        app.room.furniture.push(crate::room::FurnitureItem::default());
+        let furniture = app.room.furniture.clone();
+        crate::areas::add_task_areas_on_desks(&mut app.room.areas, &furniture);
+        app.recalculate_now();
+        app
+    }
+
+    #[test]
+    fn report_has_all_sections_and_writes_a_pdf() {
+        let app = sample_app();
+        assert!(app.result.is_some() && app.more.is_some());
+        let r = layout(&app, "Test project", "2026-12-20");
+        let all: Vec<String> = r
+            .pages
+            .iter()
+            .flatten()
+            .filter_map(|op| match op {
+                Op::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        for needle in ["LIGHTING DESIGN REPORT", "Project data", "Luminaire schedule", "Plan: illuminance", "Results", "EN 12464-1 check", "Luminaire data", "Calculation notes", "Page 1 of"] {
+            assert!(all.iter().any(|t| t.contains(needle)), "missing {needle}");
+        }
+        // Nothing drawn outside the page.
+        for op in r.pages.iter().flatten() {
+            if let Op::Text { x, y, .. } = op {
+                assert!((0.0..=W).contains(x) && (0.0..=H).contains(y), "text off the page at {x}, {y}");
+            }
+        }
+        let pdf = to_pdf(&r, "Test project").unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+        assert!(pdf.len() > 10_000);
+    }
+
+    #[test]
+    fn report_with_windows_has_a_daylight_page() {
+        let mut app = sample_app();
+        app.room.openings.push(crate::openings::OpeningItem::window(0, 2.0));
+        app.room.openings.push(crate::openings::OpeningItem::rooflight(DVec2::new(4.0, 3.0)));
+        app.recalculate_now();
+        let r = layout(&app, "Test project", "2026-12-20");
+        let all: Vec<String> = r
+            .pages
+            .iter()
+            .flatten()
+            .filter_map(|op| match op {
+                Op::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        for needle in ["Windows and rooflights", "Plan: illuminance", "Plan: daylight factor", "EN 17037 daylight provision", "Daylight factor", "daylight factor is the illuminance"] {
+            assert!(all.iter().any(|t| t.contains(needle)), "missing {needle}");
+        }
+        assert!(to_pdf(&r, "Test project").unwrap().starts_with(b"%PDF-"));
+    }
+
+    /// Manual check: `RGLIGHT_REPORT_PROJECT=x.rglight RGLIGHT_REPORT_OUT=x.pdf cargo test -p rglight-app export_project -- --ignored`
+    #[test]
+    #[ignore]
+    fn export_project() {
+        let project = std::env::var("RGLIGHT_REPORT_PROJECT").expect("RGLIGHT_REPORT_PROJECT");
+        let out = std::env::var("RGLIGHT_REPORT_OUT").expect("RGLIGHT_REPORT_OUT");
+        let mut app = RGLightApp::with_files(vec![project.into()]);
+        app.recalculate_now();
+        eprintln!("calculated in {:.0} ms ({} luminaires, {} openings)", app.calc_ms, app.luminaires.len(), app.room.openings.len());
+        // Only the luminaires change: the room's form factors and the daylight are reused.
+        if let Some(g) = app.groups.first_mut() {
+            g.mounting_height += 0.01;
+        }
+        app.recalculate_now();
+        eprintln!("luminaires moved: recalculated in {:.0} ms", app.calc_ms);
+        // One frame of dragging a luminaire (no UGR or other extra results).
+        app.dragging = Some(crate::app::DragTarget::Luminaire(0, 0));
+        if let Some(g) = app.groups.first_mut() {
+            g.mounting_height -= 0.01;
+        }
+        app.recalculate_now();
+        eprintln!("while dragging a luminaire: {:.0} ms", app.calc_ms);
+        app.dragging = None;
+        app.recalculate_now();
+        std::fs::write(out, build(&app, &app.project_name(), &today()).unwrap()).unwrap();
+    }
+}

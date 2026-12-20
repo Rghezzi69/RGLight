@@ -1,0 +1,24 @@
+[package]
+name = "rglight-app"
+description = "RGLight: free, cross-platform lighting design"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rglight"
+path = "src/main.rs"
+
+[dependencies]
+calc = { path = "../calc" }
+photometry = { path = "../photometry" }
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11"] }
+glam = "0.30"
+rfd = "0.18.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+png = "0.18.1"
+krilla = "0.8"
+epaint_default_fonts = "0.38"
+ttf-parser = "0.25"
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
