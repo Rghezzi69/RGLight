@@ -398,6 +398,7 @@ fn roof_scene(transmittance: f64, glazed: bool) -> Scene {
         placement: Placement::Roof { centre: DVec2::new(3.0, 2.0), size: DVec2::new(2.0, 1.0), rotation_deg: 0.0 },
         transmittance,
         glazed,
+        depth: 0.0,
     });
     s
 }
@@ -409,6 +410,7 @@ fn facade_scene(transmittance: f64, glazed: bool) -> Scene {
         placement: Placement::Wall { wall: 0, start: 1.0, end: 3.0, bottom: 1.0, top: 2.2 },
         transmittance,
         glazed,
+        depth: 0.0,
     });
     s
 }
@@ -677,4 +679,159 @@ fn tc14_sun_through_a_glazed_window() {
     t.add("flux on the floor = τ cos 40° × 2.4 m²", tau * alt.cos() * 2.4, floor_integral(5.0, |p| d.sun_at(p, DVec3::Z, s, None)));
     let worst = t.finish();
     assert!(worst < 2e-3, "worst error {:.3} %", worst * 100.0);
+}
+
+// ------------------------------------------------- 15. window reveals
+
+/// Brute force over a fine grid on the inner face origin + s·u + t·v (inward normal
+/// `nw`, u ⟂ v) of an opening with a reveal `depth` deep: a sample counts only when
+/// the ray from the point carries on through the outer face, the same rectangle
+/// `depth` further out.
+#[allow(clippy::too_many_arguments)]
+fn brute_force_reveal(origin: DVec3, u: DVec3, v: DVec3, nw: DVec3, depth: f64, sky: Sky, ground_reflectance: f64, p: DVec3, n: DVec3) -> f64 {
+    let k = 1000;
+    let da = u.cross(v).length() / (k * k) as f64;
+    let ground = ground_reflectance * OUTDOOR / PI;
+    let outer = origin - nw * depth;
+    let mut e = 0.0;
+    for i in 0..k {
+        for j in 0..k {
+            let s = origin + u * ((i as f64 + 0.5) / k as f64) + v * ((j as f64 + 0.5) / k as f64);
+            let d = s - p;
+            let d2 = d.length_squared();
+            let dir = d / d2.sqrt();
+            let (cos_r, cos_w) = (dir.dot(n), -dir.dot(nw));
+            if cos_r <= 0.0 || cos_w <= 0.0 {
+                continue;
+            }
+            // Where the ray meets the outer face's plane, relative to its corner.
+            let q = s + dir * (depth / cos_w) - outer;
+            let (a, b) = (q.dot(u) / u.length_squared(), q.dot(v) / v.length_squared());
+            if (0.0..=1.0).contains(&a) && (0.0..=1.0).contains(&b) {
+                let l = if dir.z >= 0.0 { sky_luminance(sky, dir.z) } else { ground };
+                e += l * cos_r * cos_w / d2 * da;
+            }
+        }
+    }
+    e
+}
+
+/// The façade room of TC9 with a 0.3 m deep reveal round its window.
+fn reveal_scene(depth: f64) -> Scene {
+    let mut s = facade_scene(1.0, false);
+    s.openings[0].depth = depth;
+    s
+}
+
+/// Sky and ground through a window in a 0.3 m thick wall: the reveal hides part of
+/// the opening from points to the side and below. Against brute force that traces
+/// each ray through both faces. Sun through the reveal: the light passing is the
+/// opening's area minus the reveal's shadow on it, (2 − |dx|)(1.2 − |dz|) for the
+/// sun's in-plane shift (dx, dz) over the wall's thickness.
+#[test]
+fn tc15_window_reveals() {
+    let (g, depth) = (0.2, 0.3);
+    let mut t = Table::new("TC15 sky + ground (%) through a window 2 × 1.2 m with a 0.3 m reveal");
+    let o = DVec3::new(1.0, 0.0, 1.0);
+    for sky in [Sky::Uniform, Sky::CieOvercast] {
+        let d = Daylight::new(&reveal_scene(depth), DaylightSettings { sky, ground_reflectance: g });
+        for (x, y, z, n) in [
+            (2.0, 1.0, 0.0, DVec3::Z),
+            (2.0, 2.5, 0.0, DVec3::Z),
+            (4.5, 1.5, 0.0, DVec3::Z),
+            (0.3, 0.6, 0.85, DVec3::Z),
+            (2.0, 1.5, 1.6, -DVec3::Y),
+            (5.0, 0.8, 1.6, -DVec3::Y),
+        ] {
+            let p = DVec3::new(x, y, z);
+            let reference = brute_force_reveal(o, DVec3::X * 2.0, DVec3::Z * 1.2, DVec3::Y, depth, sky, g, p, n);
+            t.add(format!("{sky:?} at ({x}, {y}, {z})"), reference, d.direct_at(p, n, None));
+        }
+    }
+    // The reveal takes light away: the same point without it gets more.
+    let without = Daylight::new(&reveal_scene(0.0), DaylightSettings::default()).direct_at(DVec3::new(4.5, 1.5, 0.0), DVec3::Z, None);
+    let with = Daylight::new(&reveal_scene(depth), DaylightSettings::default()).direct_at(DVec3::new(4.5, 1.5, 0.0), DVec3::Z, None);
+    assert!(with < 0.9 * without, "reveal shades a point to the side: {with} vs {without}");
+
+    let mut ts = Table::new("TC15 sun through a 0.3 m reveal, per lx of direct normal illuminance");
+    let d = Daylight::new(&reveal_scene(depth), DaylightSettings::default());
+    // Sun directions whose patch lands wholly on the floor (x 0–6, y 0–5).
+    for (alt, az) in [(40.0, 180.0), (40.0, 165.0), (25.0, 210.0)] {
+        let s = sun_vector(alt, az);
+        let c = -s.y;
+        let (dx, dz) = (s.x * depth / c, s.z * depth / c);
+        let flux = c * (2.0 - dx.abs()) * (1.2 - dz.abs());
+        ts.add(format!("flux on the floor, sun {alt}° high, azimuth {az}°"), flux, floor_integral(5.0, |p| d.sun_at(p, DVec3::Z, s, None)));
+    }
+    let worst = t.finish().max(ts.finish());
+    assert!(worst < 0.01, "worst error {:.3} %", worst * 100.0);
+}
+
+// ------------------------------------------------- 16. sloped ceilings
+
+use calc::ceiling::CeilingPlane;
+use glam::DVec2 as P;
+
+/// Closed rooms under sloped ceilings, every surface with the same reflectance and an
+/// isotropic source inside. The meshed surfaces must add up to the room's area, take
+/// all of the source's flux, and the average reflected illuminance must follow the
+/// flux balance Ē_ind = ρ·Φ / ((1 − ρ)·A), whatever the shape.
+/// Gable: 6 × 4 m, eaves 2.5 m on the long sides, ridge 4 m along the middle:
+/// floor 24, two 6 × 2.5 slopes, long walls 6 × 2.5, gable ends 4 × 2.5 + ½ · 4 × 1.5 → 110 m².
+/// Mono-pitch: 6 × 4 m from 2.5 m to 4 m across the width →
+/// 24 + 6·√18.25 + 15 + 24 + 2 · 13 m².
+#[test]
+fn tc16_sloped_ceilings() {
+    let cd = 1000.0;
+    let phi = 4.0 * PI * cd;
+    let lum = [LuminaireInstance::new(isotropic(cd), DVec3::new(3.0, 2.0, 1.5))];
+    let gable = vec![
+        CeilingPlane::through(P::new(0.0, 0.0), 2.5, P::Y, 0.75),
+        CeilingPlane::through(P::new(0.0, 4.0), 2.5, -P::Y, 0.75),
+    ];
+    let mono = vec![CeilingPlane::through(P::new(0.0, 0.0), 2.5, P::Y, 1.5 / 4.0)];
+    let mut t = Table::new("TC16 closed rooms under sloped ceilings, isotropic source Φ = 12 566 lm");
+    for (name, planes, area) in [("gable", gable, 110.0), ("mono-pitch", mono, 24.0 + 6.0 * 18.25f64.sqrt() + 15.0 + 24.0 + 26.0)] {
+        for rho in [0.0, 0.5, 0.8] {
+            let mut scene = Scene::rectangle(6.0, 4.0, 2.5, Reflectances { ceiling: rho, walls: rho, floor: rho });
+            scene.ceiling = planes.clone();
+            scene.max_patches = 3000;
+            let sol = radiosity::solve(&scene, &lum, 1e-10);
+            let (mut a, mut indirect, mut direct_flux) = (0.0, 0.0, 0.0);
+            for (k, p) in sol.patches.iter().enumerate() {
+                let total = if rho > 0.0 { sol.exitance[k] / p.reflectance } else { sol.direct[k] };
+                a += p.area;
+                indirect += (total - sol.direct[k]) * p.area;
+                direct_flux += sol.direct[k] * p.area;
+            }
+            if rho == 0.0 {
+                t.add(format!("{name}: surface area (m²)"), area, a);
+                t.add(format!("{name}: flux received directly (lm)"), phi, direct_flux);
+            } else {
+                t.add(format!("{name}, ρ = {rho}: average reflected (lx)"), rho * phi / ((1.0 - rho) * area), indirect / a);
+            }
+        }
+    }
+    // A rooflight 2 × 1 m in the mono-pitch ceiling, centred at (3, 2): the opening is
+    // tilted with the ceiling; sky component against brute force over the tilted rectangle.
+    let mut scene = Scene::rectangle(6.0, 4.0, 2.5, Reflectances::default());
+    scene.ceiling = vec![CeilingPlane::through(P::new(0.0, 0.0), 2.5, P::Y, 1.5 / 4.0)];
+    scene.openings.push(Opening {
+        placement: Placement::Roof { centre: P::new(3.0, 2.0), size: P::new(2.0, 1.0), rotation_deg: 0.0 },
+        transmittance: 1.0,
+        glazed: false,
+        depth: 0.0,
+    });
+    let z = |y: f64| 2.5 + 0.375 * y;
+    let (o, u, v) = (DVec3::new(2.0, 1.5, z(1.5)), DVec3::X * 2.0, DVec3::new(0.0, 1.0, 0.375));
+    let nw = DVec3::new(0.0, 0.375, -1.0).normalize();
+    for sky in [Sky::Uniform, Sky::CieOvercast] {
+        let d = Daylight::new(&scene, DaylightSettings { sky, ground_reflectance: 0.0 });
+        for (x, y) in [(3.0, 2.0), (1.0, 0.5), (5.0, 3.5)] {
+            let p = DVec3::new(x, y, 0.0);
+            t.add(format!("rooflight in the slope, {sky:?}, floor ({x}, {y}) (%)"), brute_force_opening(o, u, v, nw, sky, 0.0, |_| 1.0, p, DVec3::Z), d.direct_at(p, DVec3::Z, None));
+        }
+    }
+    let worst = t.finish();
+    assert!(worst < 0.01, "worst error {:.3} %", worst * 100.0);
 }

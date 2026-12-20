@@ -656,6 +656,7 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
 
     let outline_pts = screen_poly(&app.outline);
     painter.add(Shape::closed_line(outline_pts, Stroke::new(2.0, ui.visuals().strong_text_color())));
+    draw_slope(&painter, app, &to_screen, ui.visuals().strong_text_color().gamma_multiply(0.6));
     let glass = Color32::from_rgb(110, 175, 235);
     for (k, o) in app.room.openings.iter().enumerate() {
         let active = app.dragging == Some(DragTarget::Opening(k)) || hovered_opening == Some(k);
@@ -1072,6 +1073,35 @@ fn start_individual_group(app: &mut RGLightApp) -> usize {
     app.open_group = Some(g);
     g
 }
+/// A sloped ceiling on the plan: the ridge of a pitched ceiling as a dashed line, or an
+/// arrow up a single slope, each labelled with the highest ceiling.
+fn draw_slope(painter: &Painter, app: &RGLightApp, to_screen: &dyn Fn(f64, f64) -> Pos2, colour: Color32) {
+    let (room, outline) = (&app.room, &app.outline);
+    if room.slope.is_flat(room.height) || outline.len() < 3 {
+        return;
+    }
+    let font = FontId::proportional(12.0);
+    let label = |at: Pos2, text: String| {
+        let galley = painter.layout_no_wrap(text, font.clone(), Color32::WHITE);
+        let rect = Rect::from_center_size(at, galley.size() + egui::vec2(8.0, 4.0));
+        painter.rect_filled(rect, 3.0, Color32::from_black_alpha(140));
+        painter.galley(rect.min + egui::vec2(4.0, 2.0), galley, Color32::WHITE);
+    };
+    if let Some((a, b)) = room.slope.ridge(room.height, outline) {
+        let (pa, pb) = (to_screen(a.x, a.y), to_screen(b.x, b.y));
+        painter.add(Shape::dashed_line(&[pa, pb], Stroke::new(1.5, colour), 10.0, 5.0));
+        label(pa + (pb - pa) * 0.25, format!("ridge {:.2} m", room.slope.high));
+        return;
+    }
+    let (lo, hi) = crate::app::bounds(outline);
+    let c = (lo + hi) * 0.5;
+    let a = room.slope.direction_deg.to_radians();
+    let d = DVec2::new(a.cos(), a.sin()) * (hi - lo).min_element() * 0.3;
+    let (p0, p1) = (to_screen(c.x - d.x, c.y - d.y), to_screen(c.x + d.x, c.y + d.y));
+    painter.arrow(p0, p1 - p0, Stroke::new(2.0, colour));
+    label(p1 + (p1 - p0).normalized() * 18.0, format!("rises to {:.2} m", room.slope.high));
+}
+
 /// The project's other rooms on the same floor plan: dashed outlines with their names.
 fn draw_other_rooms(painter: &Painter, app: &RGLightApp, to_screen: &dyn Fn(f64, f64) -> Pos2, colour: Color32) {
     for (name, outline) in app.other_rooms_on_plan() {

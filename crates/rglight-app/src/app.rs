@@ -66,6 +66,8 @@ pub struct Room {
     pub daylight: crate::openings::DaylightInputs,
     /// Place, date and time for sunlight.
     pub sun: crate::sunlight::SunInputs,
+    /// Sloped ceiling; `height` is its lowest point.
+    pub slope: crate::room::CeilingSlope,
     /// CAD floor plan shown behind the plan view.
     pub underlay: Option<crate::underlay::Underlay>,
 }
@@ -99,6 +101,7 @@ impl Default for Room {
             openings: Vec::new(),
             daylight: crate::openings::DaylightInputs::default(),
             sun: crate::sunlight::SunInputs::default(),
+            slope: crate::room::CeilingSlope::default(),
             underlay: None,
         }
     }
@@ -255,6 +258,8 @@ pub struct RGLightApp {
     pub plan_centre: Option<DVec2>,
     /// The plan view was framed on the whole floor plan (Room-from-plan tool) last frame.
     pub plan_framed_underlay: bool,
+    /// Luminaires set above the ceiling and placed at it, in the last calculation.
+    pub lowered: usize,
     project_path: Option<PathBuf>,
     title: String,
     pub(crate) log: Vec<(bool, String)>,
@@ -305,6 +310,7 @@ impl RGLightApp {
             plan_zoom: 1.0,
             plan_centre: None,
             plan_framed_underlay: false,
+            lowered: 0,
             plan_tool: PlanTool::Select,
             luminaires: Vec::new(),
             result: None,
@@ -906,17 +912,31 @@ impl RGLightApp {
         self.grid = CalcGrid::horizontal_in(&outline, room.workplane, margin, spacing, &furniture);
         self.luminaires.clear();
         self.luminaire_source.clear();
+        // Luminaires are never above the ceiling; those set higher are put at it.
+        let ceiling = crate::room::ceiling(room, &outline);
+        self.lowered = 0;
         for (gi, g) in self.groups.iter().enumerate() {
             let Some(entry) = g.luminaire.and_then(|i| self.library.get(i)) else { continue };
             if !g.enabled {
                 continue;
             }
             for (pi, p) in g.positions(&outline).into_iter().enumerate() {
+                let top = ceiling.at(p);
+                let z = if g.on_ceiling { top } else { g.mounting_height.min(top) };
+                if !g.on_ceiling && g.mounting_height > top + 1e-6 {
+                    self.lowered += 1;
+                }
                 self.luminaires.push(LuminaireInstance {
                     rotation_deg: g.rotation_of(pi),
                     tilt_deg: g.tilt_deg,
                     dimming: g.dimming,
-                    ..LuminaireInstance::new(entry.photometry.clone(), p.extend(g.mounting_height))
+                    // On the ceiling: square to it, so a slope tilts the luminaire with it.
+                    mount: if g.on_ceiling {
+                        glam::DQuat::from_rotation_arc(DVec3::NEG_Z, ceiling.normal_at(p))
+                    } else {
+                        glam::DQuat::IDENTITY
+                    },
+                    ..LuminaireInstance::new(entry.photometry.clone(), p.extend(z))
                 });
                 let point = (g.arrangement == Arrangement::Individual).then_some(pi);
                 self.luminaire_source.push((gi, point));
@@ -937,6 +957,7 @@ impl RGLightApp {
             Reflectances { ceiling: 0.0, walls: 0.0, floor: 0.0 }
         };
         let mut scene = Scene::new(outline.clone(), room.height, reflectances);
+        scene.ceiling = room.slope.planes(room.height, &outline);
         if coarse {
             scene.max_patches = 500;
         }
@@ -1004,7 +1025,7 @@ impl RGLightApp {
                     luminaires: &self.luminaires,
                     solution: &sol,
                     outline: &outline,
-                    height: room.height,
+                    ceiling: &ceiling,
                     margin,
                     spacing,
                     furniture: &scene.furniture,
@@ -1410,7 +1431,8 @@ impl RGLightApp {
         }
         egui::Grid::new("room").num_columns(2).show(ui, |ui| {
             let r = &mut self.room;
-            num(ui, "Ceiling height (m)", &mut r.height, 1.0..=50.0);
+            let label = if r.slope.is_flat(r.height) { "Ceiling height (m)" } else { "Lowest ceiling (m)" };
+            num(ui, label, &mut r.height, 1.0..=50.0);
             num(ui, "Workplane height (m)", &mut r.workplane, 0.0..=10.0);
             num(ui, "Border (m)", &mut r.margin, 0.0..=10.0);
             ui.label("Grid spacing");
@@ -1421,6 +1443,13 @@ impl RGLightApp {
             }
             num(ui, "Maintenance factor", &mut r.maintenance_factor, 0.1..=1.0);
         });
+        crate::room::slope_inputs(ui, &mut self.room);
+        if self.lowered > 0 {
+            ui.colored_label(
+                Color32::from_rgb(230, 170, 40),
+                format!("⚠ {} luminaire(s) were set above the ceiling and are placed at it", self.lowered),
+            );
+        }
 
         ui.separator();
         ui.heading("Floor plan (DXF)");
@@ -1525,7 +1554,13 @@ impl RGLightApp {
             &mut self.groups,
             &mut self.active_group,
             &mut self.open_group,
-            PanelContext { names: &names, outline: &self.outline, room_height: self.room.height, default_luminaire },
+            PanelContext {
+                names: &names,
+                outline: &self.outline,
+                room_height: self.room.height,
+                ceiling_top: crate::room::ceiling(&self.room, &self.outline).range_over(&self.outline).1,
+                default_luminaire,
+            },
         );
         ui.separator();
         ui.heading(if self.room.interreflections { "Results: workplane" } else { "Results: direct only" });

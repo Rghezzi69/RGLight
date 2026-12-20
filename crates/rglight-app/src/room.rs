@@ -17,6 +17,122 @@ pub enum RoomShape {
     Custom,
 }
 
+/// How the ceiling slopes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum SlopeKind {
+    #[default]
+    Flat,
+    /// One slope (mono-pitch, lean-to): from the ceiling height on one side up to `high` on the other.
+    Mono,
+    /// Two slopes meeting at a ridge (duo-pitch, gable): the ceiling height at both sides, `high` at the ridge.
+    Pitched,
+}
+
+/// A sloped ceiling. The room's ceiling height is its lowest point.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CeilingSlope {
+    pub kind: SlopeKind,
+    /// Height at the high side or the ridge (m).
+    pub high: f64,
+    /// Mono: direction the ceiling rises towards; pitched: direction the ridge runs (° from +x, anticlockwise).
+    pub direction_deg: f64,
+}
+
+impl Default for CeilingSlope {
+    fn default() -> Self {
+        Self { kind: SlopeKind::Flat, high: 4.5, direction_deg: 0.0 }
+    }
+}
+
+impl CeilingSlope {
+    pub fn is_flat(&self, low: f64) -> bool {
+        self.kind == SlopeKind::Flat || self.high <= low + 1e-6
+    }
+
+    fn dir(&self) -> DVec2 {
+        let a = self.direction_deg.to_radians();
+        DVec2::new(a.cos(), a.sin())
+    }
+
+    /// The ceiling planes over `outline`, empty for a flat ceiling at `low`. The slope spans
+    /// the room: a mono-pitch ceiling from `low` on its low side to `high` on the far side;
+    /// a pitched one from `low` at both sides to `high` at a ridge through the middle.
+    pub fn planes(&self, low: f64, outline: &[DVec2]) -> Vec<calc::ceiling::CeilingPlane> {
+        use calc::ceiling::CeilingPlane;
+        if self.is_flat(low) || outline.len() < 3 {
+            return Vec::new();
+        }
+        let across = match self.kind {
+            SlopeKind::Mono => self.dir(),
+            _ => self.dir().perp(),
+        };
+        let (m0, m1) = outline.iter().map(|p| p.dot(across)).fold((f64::MAX, f64::MIN), |(lo, hi), m| (lo.min(m), hi.max(m)));
+        if m1 - m0 < 1e-6 {
+            return Vec::new();
+        }
+        let rise = self.high - low;
+        match self.kind {
+            SlopeKind::Mono => vec![CeilingPlane::through(across * m0, low, across, rise / (m1 - m0))],
+            _ => {
+                let half = (m1 - m0) / 2.0;
+                vec![
+                    CeilingPlane::through(across * m0, low, across, rise / half),
+                    CeilingPlane::through(across * m1, low, -across, rise / half),
+                ]
+            }
+        }
+    }
+
+    /// The ridge of a pitched ceiling in plan, across the room's bounds: (a, b).
+    pub fn ridge(&self, low: f64, outline: &[DVec2]) -> Option<(DVec2, DVec2)> {
+        if self.kind != SlopeKind::Pitched || self.is_flat(low) || outline.len() < 3 {
+            return None;
+        }
+        let (along, across) = (self.dir(), self.dir().perp());
+        let span = |d: DVec2| outline.iter().map(|p| p.dot(d)).fold((f64::MAX, f64::MIN), |(lo, hi), m| (lo.min(m), hi.max(m)));
+        let ((a0, a1), (c0, c1)) = (span(along), span(across));
+        let mid = across * ((c0 + c1) / 2.0);
+        Some((mid + along * a0, mid + along * a1))
+    }
+}
+
+/// The room's ceiling over `outline`: flat at the ceiling height, or sloped.
+pub fn ceiling(room: &Room, outline: &[DVec2]) -> calc::ceiling::Ceiling {
+    let planes = room.slope.planes(room.height, outline);
+    if planes.is_empty() { calc::ceiling::Ceiling::flat(room.height) } else { calc::ceiling::Ceiling { planes } }
+}
+
+/// Inputs for the ceiling's shape.
+pub fn slope_inputs(ui: &mut egui::Ui, room: &mut Room) {
+    ui.horizontal(|ui| {
+        ui.label("Ceiling");
+        let s = &mut room.slope;
+        ui.selectable_value(&mut s.kind, SlopeKind::Flat, "Flat");
+        ui.selectable_value(&mut s.kind, SlopeKind::Mono, "One slope").on_hover_text("Mono-pitch (lean-to): rises from one side to the other");
+        ui.selectable_value(&mut s.kind, SlopeKind::Pitched, "Pitched").on_hover_text("Duo-pitch (gable): rises from both sides to a ridge in the middle");
+    });
+    if room.slope.kind == SlopeKind::Flat {
+        return;
+    }
+    let low = room.height;
+    egui::Grid::new("slope").num_columns(2).show(ui, |ui| {
+        let s = &mut room.slope;
+        let (high, dir) = match s.kind {
+            SlopeKind::Mono => ("Height at the high side (m)", "Rises towards (°)"),
+            _ => ("Height at the ridge (m)", "Ridge runs along (°)"),
+        };
+        num(ui, high, &mut s.high, 0.5..=100.0);
+        num(ui, dir, &mut s.direction_deg, -360.0..=360.0);
+    });
+    let note = if room.slope.high <= low {
+        "The high side is no higher than the ceiling height: the ceiling is flat.".to_string()
+    } else {
+        "The ceiling height above is the lowest point. Directions: 0° = along x, 90° = along y.".to_string()
+    };
+    ui.label(RichText::new(note).weak().small());
+}
+
 pub const EXAMPLE_OUTLINE: &str = "0, 0\n10, 0\n10, 4\n6, 4\n6, 8\n0, 8";
 
 /// The floor outline (anticlockwise, metres) for the room's current shape.

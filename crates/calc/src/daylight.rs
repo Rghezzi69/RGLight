@@ -17,7 +17,14 @@
 //! configuration factor (Lambert's contour integral) times the luminance seen
 //! through its centre and the glazing's transmittance in that direction.
 //! Vertical openings are split at the point's eye level so the sky/ground
-//! boundary (the horizon) is exact. Openings have no depth (no reveals).
+//! boundary (the horizon) is exact.
+//!
+//! An opening can have depth: the reveal of a window in a thick wall, or the
+//! well of a rooflight. Light then has to pass both the inner and the outer
+//! face of the opening. Seen from a point, the outer face projects onto the
+//! inner one as a smaller rectangle with the same sides, so the part of the
+//! opening through which the point sees outside is found exactly. Reveals
+//! block light but do not reflect it.
 //!
 //! Skies: the CIE standard overcast sky, L(γ) = Lz (1 + 2 sin γ) / 3
 //! (CIE S 011 / ISO 15469 type 1), and the uniform sky (CIE type 0).
@@ -103,6 +110,8 @@ pub struct Opening {
     pub transmittance: f64,
     /// Glass: transmittance falls at oblique incidence. Unglazed openings transmit equally at all angles.
     pub glazed: bool,
+    /// Depth of the reveal (wall thickness) or rooflight well, from the inner face outwards (m).
+    pub depth: f64,
 }
 
 impl Opening {
@@ -172,8 +181,42 @@ struct Aperture {
     glazed: bool,
     /// u is vertical (a wall opening): split at the horizon.
     vertical: bool,
+    /// Reveal depth: the outer face is this far outside the inner one (m).
+    depth: f64,
+    /// Plane a rooflight lies in, for lifting plan points onto it.
+    plane: Option<crate::ceiling::CeilingPlane>,
     /// Convex plan pieces the rectangle is cut to (rooflights reaching outside the room).
     clip: Option<Vec<Vec<DVec2>>>,
+}
+
+impl Aperture {
+    /// Coordinates (s, t) of the in-plane vector `rel` along u and v (u and v need not be square).
+    fn param(&self, rel: DVec3) -> (f64, f64) {
+        let (uu, uv, vv) = (self.u.dot(self.u), self.u.dot(self.v), self.v.dot(self.v));
+        let (ru, rv) = (rel.dot(self.u), rel.dot(self.v));
+        let det = uu * vv - uv * uv;
+        if det.abs() < 1e-18 {
+            return (0.0, 0.0);
+        }
+        ((ru * vv - rv * uv) / det, (rv * uu - ru * uv) / det)
+    }
+
+    /// The (s, t) ranges of the inner face through which `p` also sees through the outer
+    /// face, which is the same rectangle `depth` further out. None when nothing is seen.
+    fn visible(&self, p: DVec3) -> Option<((f64, f64), (f64, f64))> {
+        if self.depth <= 0.0 {
+            return Some(((0.0, 1.0), (0.0, 1.0)));
+        }
+        let d = (p - self.origin).dot(self.normal);
+        let (sp, tp) = self.param(p - self.normal * d - self.origin);
+        // The outer face seen from p, projected onto the inner one: scaled by k about p's foot.
+        let k = d / (d + self.depth);
+        let range = |c: f64| {
+            let (lo, hi) = ((c * (1.0 - k)).max(0.0), (c * (1.0 - k) + k).min(1.0));
+            (hi - lo > 1e-9).then_some((lo, hi))
+        };
+        Some((range(sp)?, range(tp)?))
+    }
 }
 
 /// The openings of a scene as daylight sources.
@@ -191,12 +234,13 @@ impl Daylight {
     pub fn new(scene: &Scene, settings: DaylightSettings) -> Self {
         let outline = geometry::normalise(&scene.outline);
         let n = outline.len();
-        let h = scene.height.max(0.01);
+        let ceiling = scene.ceiling();
         let pieces = geometry::convex_pieces(&outline);
         let mut apertures = Vec::new();
         for o in &scene.openings {
             let t = o.transmittance.clamp(0.0, 1.0);
-            if let Some((k, s0, s1, z0, z1)) = o.wall_rect(&outline, h) {
+            let depth = o.depth.max(0.0);
+            if let Some((k, s0, s1, z0, z1)) = scene.window_rect(o) {
                 let (a, b) = (outline[k], outline[(k + 1) % n]);
                 let dir = ((b - a) / a.distance(b)).extend(0.0);
                 apertures.push(Aperture {
@@ -207,6 +251,8 @@ impl Daylight {
                     transmittance: t,
                     glazed: o.glazed,
                     vertical: true,
+                    depth,
+                    plane: None,
                     clip: None,
                 });
             } else if let Some(c) = o.roof_corners() {
@@ -225,15 +271,21 @@ impl Daylight {
                     }
                     Some(parts)
                 };
-                // Origin at corner 0; u along the first edge, v along the last, so u × v points down.
+                // In the ceiling plane at its centre. Origin at corner 0; u along the
+                // first edge, v along the last, so u × v points down.
+                let centre = (c[0] + c[2]) * 0.5;
+                let plane = ceiling.planes[ceiling.plane_at(centre)];
+                let lift = |p: DVec2| p.extend(plane.at(p));
                 apertures.push(Aperture {
-                    origin: c[0].extend(h),
-                    u: (c[3] - c[0]).extend(0.0),
-                    v: (c[1] - c[0]).extend(0.0),
-                    normal: -DVec3::Z,
+                    origin: lift(c[0]),
+                    u: lift(c[3]) - lift(c[0]),
+                    v: lift(c[1]) - lift(c[0]),
+                    normal: plane.normal(),
                     transmittance: t,
                     glazed: o.glazed,
                     vertical: false,
+                    depth,
+                    plane: Some(plane),
                     clip,
                 });
             }
@@ -257,20 +309,20 @@ impl Daylight {
         if (p - a.origin).dot(a.normal) <= 1e-9 {
             return 0.0;
         }
+        // The part seen through the outer face too: (s, t) ranges of the inner face.
+        let Some(((su0, su1), (tv0, tv1))) = a.visible(p) else { return 0.0 };
         // Distance to the rectangle, for choosing the cell size.
-        let d = p - a.origin;
-        let (lu, lv) = (a.u.length_squared(), a.v.length_squared());
-        let s = (d.dot(a.u) / lu).clamp(0.0, 1.0);
-        let t = (d.dot(a.v) / lv).clamp(0.0, 1.0);
+        let (s, t) = a.param(p - a.origin);
+        let (s, t) = (s.clamp(su0, su1), t.clamp(tv0, tv1));
         let dist = p.distance(a.origin + a.u * s + a.v * t).max(1e-6);
         let cells = |len: f64| ((CELLS_PER_RATIO * len / dist).ceil() as usize).clamp(4, MAX_CELLS);
-        let nv = cells(lv.sqrt());
+        let nv = cells(a.v.length() * (tv1 - tv0));
         // Ranges along u: split at the point's height for a vertical opening.
-        let mut ranges = vec![(0.0, 1.0)];
+        let mut ranges = vec![(su0, su1)];
         if a.vertical {
             let h = (p.z - a.origin.z) / a.u.z;
-            if h > 1e-9 && h < 1.0 - 1e-9 {
-                ranges = vec![(0.0, h), (h, 1.0)];
+            if h > su0 + 1e-9 && h < su1 - 1e-9 {
+                ranges = vec![(su0, h), (h, su1)];
             }
         }
         let ground = self.settings.ground_luminance();
@@ -280,18 +332,18 @@ impl Daylight {
             for i in 0..nu {
                 let (s0, s1) = (u0 + (u1 - u0) * i as f64 / nu as f64, u0 + (u1 - u0) * (i + 1) as f64 / nu as f64);
                 for j in 0..nv {
-                    let (t0, t1) = (j as f64 / nv as f64, (j + 1) as f64 / nv as f64);
+                    let (t0, t1) = (tv0 + (tv1 - tv0) * j as f64 / nv as f64, tv0 + (tv1 - tv0) * (j + 1) as f64 / nv as f64);
                     let at = |s: f64, t: f64| a.origin + a.u * s + a.v * t;
                     let poly = vec![at(s0, t0), at(s1, t0), at(s1, t1), at(s0, t1)];
                     if let Some(parts) = &a.clip {
                         // Rooflight partly outside the room: keep the parts inside, one by one.
-                        let z = a.origin.z;
+                        let lift = |v: DVec2| v.extend(a.plane.map_or(a.origin.z, |pl| pl.at(v)));
                         let cell: Vec<DVec2> = poly.iter().map(|q| q.truncate()).collect();
                         let ccw = if geometry::signed_area(&cell) < 0.0 { cell.iter().rev().copied().collect() } else { cell };
                         for part in parts {
                             let c = geometry::clip_convex(&ccw, part);
                             if c.len() >= 3 {
-                                let q: Vec<DVec3> = c.iter().map(|v| v.extend(z)).collect();
+                                let q: Vec<DVec3> = c.iter().map(|&v| lift(v)).collect();
                                 e += self.cell(a, p, n, &q, ground, occ);
                             }
                         }
@@ -410,10 +462,16 @@ impl Daylight {
                     return 0.0;
                 }
                 let hit = point + sun * (d / c);
-                let rel = hit - a.origin;
-                let (s, t) = (rel.dot(a.u) / a.u.length_squared(), rel.dot(a.v) / a.v.length_squared());
+                let (s, t) = a.param(hit - a.origin);
                 if !(0.0..=1.0).contains(&s) || !(0.0..=1.0).contains(&t) {
                     return 0.0;
+                }
+                // Through the outer face of the reveal as well.
+                if a.depth > 0.0 {
+                    let (so, to) = a.param(point + sun * ((d + a.depth) / c) + a.normal * a.depth - a.origin);
+                    if !(0.0..=1.0).contains(&so) || !(0.0..=1.0).contains(&to) {
+                        return 0.0;
+                    }
                 }
                 if let Some(parts) = &a.clip
                     && !parts.iter().any(|q| geometry::contains(q, hit.truncate()))
@@ -530,6 +588,7 @@ mod tests {
             placement: Placement::Wall { wall: 0, start: 1.0, end: 3.0, bottom: 1.0, top: 2.0 },
             transmittance: 1.0,
             glazed: false,
+            depth: 0.0,
         });
         let d = Daylight::new(&scene, DaylightSettings::default());
         // Wall 0 is y = 0 and the window faces +y: a surface facing +y has its back to it.

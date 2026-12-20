@@ -367,7 +367,8 @@ impl Builder {
 fn room_part(app: &RGLightApp, name: Option<&str>) -> RoomPart {
     let lum_count = app.luminaires.len();
     let mut rows: Vec<(&'static str, String)> = Vec::new();
-    rows.push(("Room", format!("{:.1} m² floor, {:.2} m high", app.floor_area, app.room.height)));
+    let high = if app.room.slope.is_flat(app.room.height) { String::new() } else { format!(" to {:.2} m", app.room.slope.high) };
+    rows.push(("Room", format!("{:.1} m² floor, {:.2} m{high} high", app.floor_area, app.room.height)));
     rows.push(("Luminaires", format!("{lum_count} in {} group(s)", app.groups.iter().filter(|g| g.enabled).count())));
     if let Some(res) = &app.result {
         rows.push(("Workplane Ē", format!("{:.0} lx (U₀ {:.2}, Emin {:.0} lx)", res.stats.avg, res.stats.u0, res.stats.min)));
@@ -565,7 +566,7 @@ fn project_data(r: &mut Report, app: &RGLightApp) {
     r.pairs(&[
         ("Shape", format!("{shape}, {:.2} × {:.2} m overall", hi.x - lo.x, hi.y - lo.y)),
         ("Floor area", format!("{:.1} m²", app.floor_area)),
-        ("Ceiling height", format!("{:.2} m", room.height)),
+        ("Ceiling", ceiling_text(room)),
         ("Workplane height", format!("{:.2} m, {:.2} m border", room.workplane, room.margin)),
         ("Reflectances", format!(
             "ceiling {:.0} %, walls {:.0} %, floor {:.0} %",
@@ -596,16 +597,23 @@ fn project_data(r: &mut Report, app: &RGLightApp) {
                         format!("{:.2} × {:.2} m", o.length, o.depth),
                     ),
                 };
+                let reveal = if o.reveal > 0.0 { format!("{:.2} m", o.reveal) } else { "none".into() };
                 let glazing = if o.glazed {
                     format!("τv {:.0} % × frame {:.0} % × dirt {:.0} %", o.transmittance * 100.0, o.frame_factor * 100.0, o.dirt_factor * 100.0)
                 } else {
                     "unglazed".into()
                 };
-                vec![cell(format!("{} {}", o.name, k + 1)), cell(place), cell(size), cell(glazing)]
+                vec![cell(format!("{} {}", o.name, k + 1)), cell(place), cell(size), cell(reveal), cell(glazing)]
             })
             .collect();
         r.table(
-            &[col("Opening", 80.0, Align::Left), col("Where", 140.0, Align::Left), col("Size", 125.0, Align::Left), col("Glazing", 150.0, Align::Left)],
+            &[
+                col("Opening", 60.0, Align::Left),
+                col("Where", 125.0, Align::Left),
+                col("Size", 115.0, Align::Left),
+                col("Reveal", 50.0, Align::Left),
+                col("Glazing", 145.0, Align::Left),
+            ],
             &rows,
         );
     }
@@ -632,7 +640,7 @@ fn project_data(r: &mut Report, app: &RGLightApp) {
             cell(count.to_string()),
             cell(flux.map_or("–".into(), |f| format!("{f:.0}"))),
             cell(power.map_or("–".into(), |w| format!("{w:.1}"))),
-            cell(format!("{:.2}", g.mounting_height)),
+            cell(if g.on_ceiling { "ceiling".into() } else { format!("{:.2}", g.mounting_height) }),
         ]);
     }
     r.table(
@@ -1139,7 +1147,8 @@ fn notes(r: &mut Report, reflected: (bool, bool), daylight: bool, sun: bool) {
             "The daylight factor is the illuminance indoors as a percentage of that on an unobstructed horizontal plane \
              outdoors under the same overcast sky, without sunlight. It adds light from the sky seen through the openings, \
              light from the ground outside (a diffuse plane lit by the sky), and light reflected inside the room.",
-            "Openings are taken as having no depth (no window reveals) and there are no outside obstructions. Clear glass \
+            "Light through a window with a reveal, or a rooflight with a well, has to pass both the inner and the outer face \
+             of the opening; the reveal itself does not reflect light. There are no outside obstructions. Clear glass \
              transmits less at oblique angles (Fresnel equations); frame and dirt allowances multiply the transmittance.",
             "The EN 17037 targets in RGLight were entered by hand, and the site median external diffuse illuminance is \
              an input: check both against the standard before relying on this report.",
@@ -1159,6 +1168,24 @@ fn notes(r: &mut Report, reflected: (bool, bool), daylight: bool, sun: bool) {
         ] {
             r.para(s, 9.0, BLACK);
         }
+    }
+}
+
+/// The ceiling's height and shape, for the project data.
+fn ceiling_text(room: &crate::app::Room) -> String {
+    use crate::room::SlopeKind;
+    if room.slope.is_flat(room.height) {
+        return format!("flat, {:.2} m high", room.height);
+    }
+    match room.slope.kind {
+        SlopeKind::Mono => format!(
+            "one slope, from {:.2} m rising to {:.2} m towards {:.0}°",
+            room.height, room.slope.high, room.slope.direction_deg
+        ),
+        _ => format!(
+            "pitched, {:.2} m at the sides and {:.2} m at a ridge running at {:.0}°",
+            room.height, room.slope.high, room.slope.direction_deg
+        ),
     }
 }
 
@@ -1385,6 +1412,59 @@ mod tests {
         // A room with another drawing is not shown.
         app.room.underlay = Some(Underlay { data: Shared(std::sync::Arc::new(PlanData::default())), ..Underlay::default() });
         assert!(app.other_rooms_on_plan().is_empty());
+    }
+
+    #[test]
+    fn sloped_ceilings_rise_where_set_and_luminaires_stay_under_them() {
+        use crate::room::SlopeKind;
+        let mut app = sample_app();
+        // 8 × 6 m room: pitched from 3 m at y = 0 and y = 6 to 5 m at a ridge along x.
+        app.room.slope.kind = SlopeKind::Pitched;
+        app.room.slope.high = 5.0;
+        app.room.slope.direction_deg = 0.0;
+        app.recalculate_now();
+        let c = crate::room::ceiling(&app.room, &app.outline);
+        let at = |x: f64, y: f64| c.at(DVec2::new(x, y));
+        assert!((at(1.0, 0.0) - 3.0).abs() < 1e-9 && (at(4.0, 3.0) - 5.0).abs() < 1e-9 && (at(7.0, 4.5) - 4.0).abs() < 1e-9);
+        assert_eq!(app.lowered, 0);
+        // Luminaires at 4.5 m are above the ceiling near the sides: they are put at it.
+        app.groups[0].mounting_height = 4.5;
+        app.recalculate_now();
+        assert!(app.lowered > 0);
+        assert!(app.luminaires.iter().all(|l| l.position.z <= at(l.position.x, l.position.y) + 1e-9));
+        // On the ceiling: each follows the slope.
+        app.groups[0].on_ceiling = true;
+        app.recalculate_now();
+        assert!(app.luminaires.iter().all(|l| (l.position.z - at(l.position.x, l.position.y)).abs() < 1e-9));
+        // ... and is square to it: no direct light on the ceiling it sits in.
+        let l = &app.luminaires[0];
+        let n = c.normal_at(l.position.truncate());
+        assert!((l.orientation() * glam::DVec3::NEG_Z - n).length() < 1e-9, "aimed square to the ceiling");
+        let along = n.cross(glam::DVec3::X).normalize();
+        assert_eq!(l.intensity_toward(along), 0.0, "a downlight sends nothing along the ceiling");
+        assert!(app.result.is_some() && app.more.as_ref().is_some_and(|m| m.ceiling.stats.count > 0));
+        // Mono-pitch rising along y: 3 m at y = 0, 5 m at y = 6.
+        app.room.slope.kind = SlopeKind::Mono;
+        app.room.slope.direction_deg = 90.0;
+        let c = crate::room::ceiling(&app.room, &app.outline);
+        assert!((c.at(DVec2::new(2.0, 0.0)) - 3.0).abs() < 1e-9 && (c.at(DVec2::new(2.0, 6.0)) - 5.0).abs() < 1e-9);
+        let all = texts(&layout(&app, "Slope", "2026-12-20"));
+        assert!(all.iter().any(|t| t.contains("one slope, from 3.00 m rising to 5.00 m")));
+    }
+
+    #[test]
+    fn new_windows_have_a_reveal_and_old_projects_keep_none() {
+        assert_eq!(crate::openings::OpeningItem::window(0, 1.0).reveal, 0.2);
+        let old: crate::openings::OpeningItem = serde_json::from_str(r#"{"name":"Window","width":2.0}"#).unwrap();
+        assert_eq!((old.width, old.reveal), (2.0, 0.0));
+        let mut app = sample_app();
+        app.room.openings.push(crate::openings::OpeningItem::window(0, 2.0));
+        app.recalculate_now();
+        let with = app.daylight.as_ref().unwrap().grid.stats.avg;
+        app.room.openings[0].reveal = 0.0;
+        app.recalculate_now();
+        let without = app.daylight.as_ref().unwrap().grid.stats.avg;
+        assert!(with < without, "a reveal lets in less daylight: {with} vs {without}");
     }
 
     #[test]

@@ -37,7 +37,7 @@ pub struct Inputs<'a> {
     pub luminaires: &'a [LuminaireInstance],
     pub solution: &'a RadiositySolution,
     pub outline: &'a [DVec2],
-    pub height: f64,
+    pub ceiling: &'a calc::ceiling::Ceiling,
     pub margin: f64,
     pub spacing: f64,
     pub furniture: &'a [Furniture],
@@ -59,7 +59,7 @@ pub fn compute(i: Inputs) -> MoreResults {
             AreaResult { result, surrounding }
         })
         .collect();
-    let walls = metrics::wall_grids(i.outline, i.height, None, i.furniture);
+    let walls = metrics::wall_grids_under(i.outline, i.ceiling, None, i.furniture);
     let walls: Vec<(CalcGrid, GridResult)> = walls
         .into_iter()
         .map(|g| {
@@ -68,8 +68,12 @@ pub fn compute(i: Inputs) -> MoreResults {
         })
         .collect();
     let all: Vec<f64> = walls.iter().flat_map(|(_, r)| r.values.iter().copied()).collect();
-    let ceiling_grid = metrics::ceiling_grid(i.outline, i.height, i.spacing, i.furniture);
-    let ceiling = compute_grid_total(lums, &ceiling_grid, mf, sol);
+    // One grid per ceiling plane; the ceiling result takes all their points together.
+    let ceiling_values: Vec<f64> = metrics::ceiling_grids(i.outline, i.ceiling, i.spacing, i.furniture)
+        .iter()
+        .flat_map(|g| compute_grid_total(lums, g, mf, sol).values)
+        .collect();
+    let ceiling = GridResult { nu: ceiling_values.len(), nv: 1, stats: Stats::of(&ceiling_values), values: ceiling_values };
     let cyl_grid = metrics::cylindrical_grid(i.outline, i.eye_height, i.margin, i.spacing, i.furniture);
     let cylindrical = metrics::compute_cylindrical(lums, &cyl_grid, mf, sol);
     let observers =
@@ -475,7 +479,7 @@ fn walls_section(ui: &mut egui::Ui, app: &RGLightApp) {
             r.stats.avg,
             r.stats.u0
         ));
-        grid_map(ui, r, g.u.length() as f32 * scale, app.room.height as f32 * scale, max, true, 0);
+        grid_map(ui, r, g.u.length() as f32 * scale, g.v.length() as f32 * scale, max, true, 0);
         ui.add_space(6.0);
     }
     ui.label(RichText::new(format!("Colour scale 0 – {max:.0} lx; brighter cells show as the top colour. Grey: hidden behind furniture.")).weak().small());

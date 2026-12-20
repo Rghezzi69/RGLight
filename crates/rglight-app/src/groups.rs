@@ -50,6 +50,8 @@ pub struct LuminaireGroup {
     #[serde(deserialize_with = "points_xy_or_xyt")]
     pub points: Vec<Point>,
     pub mounting_height: f64,
+    /// Mounted on the ceiling: each luminaire at the ceiling's height above it, following a slope.
+    pub on_ceiling: bool,
     pub rotation_deg: f64,
     pub tilt_deg: f64,
     /// Light output multiplier, 0–1 (power is assumed to scale with it).
@@ -69,6 +71,7 @@ impl Default for LuminaireGroup {
             region: [0.0, 0.0, 4.0, 3.0],
             points: Vec::new(),
             mounting_height: 3.0,
+            on_ceiling: false,
             rotation_deg: 0.0,
             tilt_deg: 0.0,
             dimming: 1.0,
@@ -154,6 +157,8 @@ pub struct PanelContext<'a> {
     pub names: &'a [String],
     pub outline: &'a [DVec2],
     pub room_height: f64,
+    /// The highest point of the ceiling (the same as `room_height` when it is flat).
+    pub ceiling_top: f64,
     pub default_luminaire: Option<usize>,
 }
 
@@ -252,7 +257,13 @@ pub fn groups_panel(
                         ui.end_row();
                     }
                 }
-                num(ui, "Mounting height (m)", &mut g.mounting_height, 0.1..=100.0);
+                ui.label("Mounting");
+                ui.checkbox(&mut g.on_ceiling, "On the ceiling")
+                    .on_hover_text("Each luminaire at the ceiling above it, following a sloped ceiling");
+                ui.end_row();
+                if !g.on_ceiling {
+                    num(ui, "Mounting height (m)", &mut g.mounting_height, 0.1..=100.0);
+                }
                 num(ui, "Rotation (°)", &mut g.rotation_deg, -360.0..=360.0);
                 num(ui, "Tilt (°)", &mut g.tilt_deg, -180.0..=180.0);
                 ui.label("Dimming");
@@ -265,8 +276,13 @@ pub fn groups_panel(
                 }
                 ui.end_row();
             });
-            if g.mounting_height > cx.room_height {
-                ui.colored_label(Color32::from_rgb(230, 170, 40), "⚠ Above the ceiling");
+            if !g.on_ceiling && g.mounting_height > cx.ceiling_top + 1e-9 {
+                ui.colored_label(Color32::from_rgb(230, 170, 40), "⚠ Above the ceiling: luminaires are placed at it");
+            } else if !g.on_ceiling && g.mounting_height > cx.room_height + 1e-9 {
+                ui.colored_label(
+                    Color32::from_rgb(230, 170, 40),
+                    "⚠ Above the sloped ceiling in places: luminaires there are placed at it",
+                );
             }
             if g.arrangement == Arrangement::Individual && g.points.is_empty() {
                 ui.label(RichText::new("Choose “Place luminaires” above the plan and click to add.").weak().small());

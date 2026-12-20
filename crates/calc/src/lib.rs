@@ -5,6 +5,7 @@
 //! times the largest luminous dimension. Reflected light and shadows in rooms of
 //! any outline, with furniture, come from [`radiosity`].
 
+pub mod ceiling;
 pub mod daylight;
 pub mod sun;
 pub mod geometry;
@@ -28,16 +29,20 @@ pub struct LuminaireInstance {
     pub tilt_deg: f64,
     /// Dimming / per-luminaire flux multiplier (1.0 = as measured).
     pub dimming: f64,
+    /// Turn applied before rotation and tilt: identity for a luminaire aimed down, or
+    /// the turn that sets it square to a sloped ceiling.
+    pub mount: DQuat,
 }
 
 impl LuminaireInstance {
     pub fn new(photometry: Arc<Photometry>, position: DVec3) -> Self {
-        Self { photometry, position, rotation_deg: 0.0, tilt_deg: 0.0, dimming: 1.0 }
+        Self { photometry, position, rotation_deg: 0.0, tilt_deg: 0.0, dimming: 1.0, mount: DQuat::IDENTITY }
     }
 
     /// Rotation from the luminaire's photometric frame to the room.
     pub fn orientation(&self) -> DQuat {
-        DQuat::from_rotation_z(self.rotation_deg.to_radians())
+        self.mount
+            * DQuat::from_rotation_z(self.rotation_deg.to_radians())
             * DQuat::from_rotation_y(self.tilt_deg.to_radians())
     }
 

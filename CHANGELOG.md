@@ -15,6 +15,12 @@ Notable changes to RGLight, newest first. Dates are when the version was release
   luminaires, windows and settings. Rooms taken from the same floor plan are shown around
   the one being edited, and the PDF report covers every room. Project format version 7;
   older one-room projects still open.
+- Sloped ceilings: one slope or pitched (with a ridge), drawn on the plan, used in every
+  calculation and in 3D. Luminaires can sit on the ceiling and follow the slope; any set
+  above the ceiling are placed at it.
+- Window reveals and rooflight wells: a depth for each opening, which cuts the sky, ground
+  and sun seen through it. New openings get 0.2 m; older projects keep none. Project format
+  version 8.
 
 ## [0.1.0] - 2026-12-20
 

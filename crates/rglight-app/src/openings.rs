@@ -45,6 +45,10 @@ pub struct OpeningItem {
     pub frame_factor: f64,
     /// Allowance for dirt on the glass (1 = clean).
     pub dirt_factor: f64,
+    /// Depth of the reveal (the wall's thickness) or of a rooflight's well (m).
+    /// Missing in projects from before reveals were added, which had none.
+    #[serde(default)]
+    pub reveal: f64,
 }
 
 impl Default for OpeningItem {
@@ -73,6 +77,7 @@ impl OpeningItem {
             transmittance: 0.70,
             frame_factor: 0.80,
             dirt_factor: 0.90,
+            reveal: 0.2,
         }
     }
 
@@ -105,7 +110,7 @@ impl OpeningItem {
                 rotation_deg: self.rotation_deg,
             },
         };
-        Opening { placement, transmittance: self.effective_transmittance(), glazed: self.glazed }
+        Opening { placement, transmittance: self.effective_transmittance(), glazed: self.glazed, depth: self.reveal.max(0.0) }
     }
 
     /// Ends of a window along its wall in plan, clamped to the wall.
@@ -300,7 +305,7 @@ pub fn openings_panel(
     }
     let mut remove = None;
     let mut duplicate = None;
-    let height = room.height;
+    let ceiling = crate::room::ceiling(room, outline);
     for (k, item) in room.openings.iter_mut().enumerate() {
         let header = egui::CollapsingHeader::new(format!("{} {}", item.name, k + 1)).id_salt(("opening", k));
         let header = if *open == Some(k) { header.open(Some(true)) } else { header };
@@ -340,6 +345,11 @@ pub fn openings_panel(
                         num(ui, "Rotation (°)", &mut item.rotation_deg, -360.0..=360.0);
                     }
                 }
+                let reveal = match item.kind {
+                    OpeningKind::Window => "Reveal depth (m)",
+                    OpeningKind::Rooflight => "Well depth (m)",
+                };
+                num(ui, reveal, &mut item.reveal, 0.0..=5.0);
                 ui.label("Glazing");
                 ui.checkbox(&mut item.glazed, "Glazed").on_hover_text("Off: an open, unglazed opening");
                 ui.end_row();
@@ -360,8 +370,12 @@ pub fn openings_panel(
                 if item.wall >= outline.len() {
                     ui.colored_label(egui::Color32::from_rgb(220, 80, 80), "⚠ This wall is not in the room: the window is left out");
                 } else {
-                    let len = outline[item.wall].distance(outline[(item.wall + 1) % outline.len()]);
-                    if item.offset + item.width > len + 1e-9 || item.sill + item.height > height + 1e-9 {
+                    let (a, b) = (outline[item.wall], outline[(item.wall + 1) % outline.len()]);
+                    let len = a.distance(b);
+                    // The wall's top over the window: lowest at one of its ends (the ceiling is concave).
+                    let at = |s: f64| ceiling.at(a + (b - a) / len * s.clamp(0.0, len));
+                    let top = at(item.offset).min(at(item.offset + item.width));
+                    if item.offset + item.width > len + 1e-9 || item.sill + item.height > top + 1e-9 {
                         ui.colored_label(egui::Color32::from_rgb(230, 170, 40), "⚠ Larger than the wall: cut at its edges");
                     }
                 }

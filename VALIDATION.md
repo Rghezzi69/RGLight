@@ -44,6 +44,8 @@ illuminance 100 lx).
 | TC12 Sun position | Declination at the June solstice, the yearly extremes of the equation of time, and the noon altitude at latitudes 60° N to 34° S | Obliquity of the ecliptic (Meeus); US Naval Observatory equation of time (−14.2 min, +16.4 min); 90° − \|φ − δ\| | 8 | 0.56 % (0.09 min) | 1 % |
 | TC13 Sun through a rooflight | Direct sun through an unglazed 2 × 1 m rooflight, sun 60° high: the sunlit patch on the floor (inside, at its corners, just outside) and the flux reaching the floor | Geometry: the opening shifted by h / tan α, E = Edn·sin α; flux = Edn·sin α·A | 6 | < 0.001 % | 0.2 % |
 | TC14 Sun through a glazed window | Direct sun through a 2 × 1.2 m window, τ 0.7 clear glass, sun 40° high: patch on the floor, a wall it cannot reach, a downward face, and the flux on the floor | Geometry and textbook Fresnel transmittance (n = 1.52); flux = Edn·τ(θ)·cos α·A | 8 | 0.007 % | 0.2 % |
+| TC15 Window reveals | Sky and ground light through a 2 × 1.2 m window with a 0.3 m reveal, uniform and CIE overcast skies, on the floor and on vertical planes beside and in front of the window; sun at three positions, flux on the floor | Brute-force integration over the outer face of the opening, keeping only directions that also pass the inner face; for the sun, the overlap of the two faces projected along the sun's direction | 15 | 0.33 % | 1 % |
+| TC16 Sloped ceilings | Closed rooms under a gable (pitched) and a mono-pitch ceiling, isotropic source: total surface area, flux received directly, average reflected illuminance (ρ = 0.5, 0.8); and the daylight factor under a rooflight set in the slope | Exact surface areas; flux balance as TC4; brute-force integration for the tilted rooflight | 14 | 0.22 % | 1 % |
 
 ### Area sources: why it matters
 
@@ -58,8 +60,8 @@ distance, which keeps the error under 1 %.
 ## Not covered yet
 
 - **Outside obstructions** (CIE's façade case with an obstructing building):
-  RGLight does not model buildings outside yet. Window reveals (wall
-  thickness) are not modelled either.
+  RGLight does not model buildings outside yet. Window reveals and rooflight
+  wells block light (TC15) but do not reflect it.
 - **CIE general skies other than overcast and uniform** (ISO 15469 types 2–15).
   For sunlight, a clear or partly cloudy sky's diffuse light is taken as
   uniform, and the outdoor illuminances follow the IES daylight availability

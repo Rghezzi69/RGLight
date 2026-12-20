@@ -4,6 +4,7 @@
 //! All functions take a radiosity solution for reflected light and shadows;
 //! with `None` they give direct light only, without shadows.
 
+use crate::ceiling::Ceiling;
 use crate::radiosity::{Furniture, RadiositySolution};
 use crate::{grid_values, CalcGrid, GridResult, LuminaireInstance};
 use glam::{DVec2, DVec3};
@@ -23,11 +24,24 @@ pub const HIDDEN_BEHIND: f64 = 0.15;
 /// by furniture within [`HIDDEN_BEHIND`] of the wall are left out. With spacing None, each
 /// wall gets the EN 12464-1 spacing for its own size.
 pub fn wall_grids(outline: &[DVec2], height: f64, spacing: Option<f64>, furniture: &[Furniture]) -> Vec<CalcGrid> {
+    wall_grids_under(outline, &Ceiling::flat(height), spacing, furniture)
+}
+
+/// Wall grids up to a flat or sloped ceiling: each grid reaches the wall's highest
+/// point, and points above the wall's top are left out.
+pub fn wall_grids_under(outline: &[DVec2], ceiling: &Ceiling, spacing: Option<f64>, furniture: &[Furniture]) -> Vec<CalcGrid> {
     let n = outline.len();
     (0..n)
         .map(|k| {
             let (a, b) = (outline[k], outline[(k + 1) % n]);
             let along = b - a;
+            let tops: Vec<f64> = [0.0, along.length()]
+                .into_iter()
+                .chain(ceiling.breaks_along(a, b))
+                .map(|s| ceiling.at(a + along.normalize_or_zero() * s))
+                .collect();
+            let height = tops.iter().copied().fold(0.0, f64::max);
+            let sloped = tops.iter().any(|t| (t - height).abs() > 1e-9);
             let sp = spacing.unwrap_or_else(|| crate::en12464_spacing(along.length().max(height))).max(0.01);
             let inward = DVec2::new(-along.y, along.x).normalize_or_zero();
             let mut grid = CalcGrid {
@@ -40,13 +54,13 @@ pub fn wall_grids(outline: &[DVec2], height: f64, spacing: Option<f64>, furnitur
                 normal: inward.extend(0.0),
                 mask: Vec::new(),
             };
-            if !furniture.is_empty() {
+            if !furniture.is_empty() || sloped {
                 grid.mask = (0..grid.nu * grid.nv)
                     .map(|i| {
-                        // Leave out wall hidden behind furniture standing against it.
+                        // Leave out wall hidden behind furniture standing against it, and above the top.
                         let p = grid.point(i % grid.nu, i / grid.nu);
                         let front = p + grid.normal * HIDDEN_BEHIND;
-                        !furniture.iter().any(|f| f.contains(p) || f.contains(front))
+                        !furniture.iter().any(|f| f.contains(p) || f.contains(front)) && p.z < ceiling.at(p.truncate())
                     })
                     .collect();
             }
@@ -61,6 +75,43 @@ pub fn ceiling_grid(outline: &[DVec2], height: f64, spacing: f64, furniture: &[F
     grid.name = "Ceiling".into();
     grid.normal = -DVec3::Z;
     grid
+}
+
+/// Grids just under a flat or sloped ceiling: one per ceiling plane, in that plane,
+/// each with the points where that plane is the ceiling.
+pub fn ceiling_grids(outline: &[DVec2], ceiling: &Ceiling, spacing: f64, furniture: &[Furniture]) -> Vec<CalcGrid> {
+    if ceiling.is_flat() {
+        return vec![ceiling_grid(outline, ceiling.planes[0].z0, spacing, furniture)];
+    }
+    let plan = CalcGrid::horizontal_in(outline, 0.0, 0.0, spacing, &[]);
+    (0..ceiling.planes.len())
+        .map(|k| {
+            let plane = ceiling.planes[k];
+            let normal = plane.normal();
+            let lift = |p: DVec2| p.extend(plane.at(p));
+            let o = plan.origin.truncate();
+            let (u, v) = (plan.u.truncate(), plan.v.truncate());
+            let mut grid = CalcGrid {
+                name: if ceiling.planes.len() > 1 { format!("Ceiling {}", k + 1) } else { "Ceiling".into() },
+                origin: lift(o) + normal * SURFACE_OFFSET,
+                u: lift(o + u) - lift(o),
+                v: lift(o + v) - lift(o),
+                nu: plan.nu,
+                nv: plan.nv,
+                normal,
+                mask: Vec::new(),
+            };
+            grid.mask = (0..grid.nu * grid.nv)
+                .map(|i| {
+                    let p = grid.point(i % grid.nu, i / grid.nu);
+                    plan.is_active(i % grid.nu, i / grid.nu)
+                        && ceiling.plane_at(p.truncate()) == k
+                        && !furniture.iter().any(|f| f.contains(p))
+                })
+                .collect();
+            grid
+        })
+        .collect()
 }
 
 /// A horizontal grid of points for cylindrical illuminance at `height`

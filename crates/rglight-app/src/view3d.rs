@@ -465,6 +465,7 @@ fn build_mesh(app: &RGLightApp, sol: &RadiositySolution, view: &View3d, layer: L
     }
     // Luminaires: small glowing boxes of their luminous size, correctly oriented.
     let glow = Rgba::from_rgb(1.0, 0.97, 0.85);
+    let ceiling = crate::room::ceiling(&app.room, &app.outline);
     for l in &app.luminaires {
         let p = &l.photometry;
         let half = DVec3::new(
@@ -473,9 +474,14 @@ fn build_mesh(app: &RGLightApp, sol: &RadiositySolution, view: &View3d, layer: L
             p.luminous_height_m.max(0.03),
         ) * 0.5;
         let rot = l.orientation();
-        // Keep a ceiling-mounted luminaire just below the ceiling so it is not hidden inside it.
-        let mut centre = l.position;
-        centre.z = centre.z.min(app.room.height - half.z);
+        // Keep a ceiling-mounted luminaire just below the ceiling so it is not hidden inside it:
+        // its top face against the ceiling, along its own axis (square to a slope when mounted on one).
+        let top = ceiling.at(l.position.truncate());
+        let centre = if l.position.z > top - half.z {
+            l.position.truncate().extend(top) + rot * DVec3::new(0.0, 0.0, -half.z)
+        } else {
+            l.position
+        };
         let corner = |sx: f64, sy: f64, sz: f64| v3(centre + rot * DVec3::new(sx * half.x, sy * half.y, sz * half.z));
         for (axis, sign) in [(0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0), (2, 1.0), (2, -1.0)] {
             let mut pts = [[0.0f64; 3]; 4];
@@ -580,7 +586,7 @@ pub fn view_3d(ui: &mut egui::Ui, app: &mut RGLightApp, frame: &eframe::Frame) {
     // Camera controls.
     let (min, max) = crate::app::bounds(&app.outline);
     let span = max - min;
-    let height = app.room.height;
+    let height = crate::room::ceiling(&app.room, &app.outline).range_over(&app.outline).1;
     let extent = span.x.max(span.y).max(height) as f32;
     let v = &mut app.view3d;
     if resp.dragged_by(egui::PointerButton::Primary) {

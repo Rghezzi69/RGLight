@@ -20,7 +20,8 @@ const OLD_FORMAT_TAG: &str = "lightplan-project";
 /// 5: a DXF floor plan behind the room.
 /// 6: place, date and time for sunlight.
 /// 7: several rooms, each with its own luminaire groups.
-const VERSION: u32 = 7;
+/// 8: sloped ceilings, window reveals, luminaires on the ceiling.
+const VERSION: u32 = 8;
 
 #[derive(Serialize, Deserialize)]
 pub struct ProjectFile {

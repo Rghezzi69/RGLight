@@ -1,8 +1,8 @@
 //! Inter-reflections in a room by the radiosity method.
 //!
 //! The room is a floor outline (any simple polygon, so L-shaped and other
-//! non-rectangular rooms work) extruded to the ceiling height, plus box-shaped
-//! furniture. Every surface is split into convex patches. Each patch is a
+//! non-rectangular rooms work) with walls up to the ceiling, which is flat or
+//! sloped (see [`crate::ceiling`]), plus box-shaped furniture. Every surface is split into convex patches. Each patch is a
 //! diffuse (Lambertian) reflector with exitance M = ρ · (E_direct + Σ F·M_other).
 //!
 //! Form factors from a patch centre to each other patch use Lambert's contour
@@ -208,12 +208,15 @@ impl Patch {
     }
 }
 
-/// A room: floor outline extruded to `height`, with furniture and openings.
+/// A room: floor outline with walls up to the ceiling, with furniture and openings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scene {
     /// Floor outline in plan, metres; any simple polygon.
     pub outline: Vec<DVec2>,
+    /// Height of a flat ceiling; used when `ceiling` is empty.
     pub height: f64,
+    /// Sloped ceiling: the lowest of these planes. Empty for a flat ceiling at `height`.
+    pub ceiling: Vec<crate::ceiling::CeilingPlane>,
     pub reflectances: Reflectances,
     pub furniture: Vec<Furniture>,
     /// Windows and rooflights; they reflect little and let daylight in.
@@ -224,7 +227,39 @@ pub struct Scene {
 
 impl Scene {
     pub fn new(outline: Vec<DVec2>, height: f64, reflectances: Reflectances) -> Self {
-        Self { outline: geometry::normalise(&outline), height, reflectances, furniture: Vec::new(), openings: Vec::new(), max_patches: 1800 }
+        Self {
+            outline: geometry::normalise(&outline),
+            height,
+            ceiling: Vec::new(),
+            reflectances,
+            furniture: Vec::new(),
+            openings: Vec::new(),
+            max_patches: 1800,
+        }
+    }
+
+    /// The ceiling as planes (one level plane when it is flat).
+    pub fn ceiling(&self) -> crate::ceiling::Ceiling {
+        if self.ceiling.is_empty() {
+            crate::ceiling::Ceiling::flat(self.height.max(0.01))
+        } else {
+            crate::ceiling::Ceiling { planes: self.ceiling.clone() }
+        }
+    }
+
+    /// A window's place in its wall, (wall, start, end, sill, head), cut to the wall's
+    /// length and kept under the ceiling; None for a rooflight or a window with no area.
+    pub fn window_rect(&self, o: &crate::daylight::Opening) -> Option<(usize, f64, f64, f64, f64)> {
+        let outline = geometry::normalise(&self.outline);
+        let (k, s0, s1, z0, z1) = o.wall_rect(&outline, f64::INFINITY)?;
+        let n = outline.len();
+        let (a, b) = (outline[k], outline[(k + 1) % n]);
+        let dir = (b - a) / a.distance(b);
+        // The ceiling is lowest along a wall at one of the window's ends (it is concave).
+        let c = self.ceiling();
+        let top = c.at(a + dir * s0).min(c.at(a + dir * s1));
+        let z1 = z1.min(top);
+        (z1 - z0 > 1e-3).then_some((k, s0, s1, z0, z1))
     }
 
     /// A rectangular room with its corner at the origin.
@@ -248,7 +283,8 @@ impl Scene {
     /// Split every surface into convex patches of about the same size.
     pub fn patches(&self) -> Vec<Patch> {
         let outline = geometry::normalise(&self.outline);
-        let h = self.height.max(0.01);
+        let ceiling = self.ceiling();
+        let h = ceiling.range_over(&outline).1.max(0.01);
         let n = outline.len();
         let floor_area = geometry::signed_area(&outline).abs();
         let perimeter: f64 = (0..n).map(|k| outline[k].distance(outline[(k + 1) % n])).sum();
@@ -290,11 +326,16 @@ impl Scene {
             patches.extend(Patch::new(Surface::Floor, face, p, r.floor));
         }
         face += 1;
-        // Ceiling, with rooflights cut out of the cells they cover.
+        // Ceiling, one face per plane, with rooflights cut out of the cells they cover.
         let roofs: Vec<(usize, [DVec2; 4])> =
             self.openings.iter().enumerate().filter_map(|(i, o)| o.roof_corners().map(|c| (i, c))).collect();
-        for poly in &floor_polys {
-            let mut parts: Vec<(Surface, Vec<DVec2>)> = vec![(Surface::Ceiling, poly.clone())];
+        for (k, plane) in ceiling.planes.iter().enumerate() {
+        for cell in &floor_polys {
+            let poly = ceiling.region(k, cell);
+            if poly.len() < 3 || geometry::signed_area(&poly) < 1e-9 {
+                continue;
+            }
+            let mut parts: Vec<(Surface, Vec<DVec2>)> = vec![(Surface::Ceiling, poly)];
             for &(i, corners) in &roofs {
                 let mut next = Vec::new();
                 for (s, part) in parts {
@@ -315,36 +356,52 @@ impl Scene {
                     Surface::Opening(i) => self.openings[i].reflectance(),
                     _ => r.ceiling,
                 };
-                let p: Vec<DVec3> = part.iter().rev().map(|v| v.extend(h)).collect();
+                let p: Vec<DVec3> = part.iter().rev().map(|v| v.extend(plane.at(*v))).collect();
                 patches.extend(Patch::new(s, face, p, rho));
             }
         }
         face += 1;
+        }
 
         // Walls: u × v points into the room for an anticlockwise outline.
-        // A wall with windows is cut into rectangles at the window edges.
+        // A wall with windows is cut into rectangles at the window edges; under a
+        // sloped ceiling, cells are cut to the wall's top, a straight line between breaks.
         for k in 0..n {
             let (a, b) = (outline[k], outline[(k + 1) % n]);
             let len = a.distance(b);
-            let dir = ((b - a) / len).extend(0.0);
+            let dir2 = (b - a) / len;
+            let dir = dir2.extend(0.0);
+            let top = |s: f64| ceiling.at(a + dir2 * s);
             let holes: Vec<(usize, f64, f64, f64, f64)> = self
                 .openings
                 .iter()
                 .enumerate()
-                .filter_map(|(i, o)| o.wall_rect(&outline, h).filter(|w| w.0 == k).map(|w| (i, w.1, w.2, w.3, w.4)))
+                .filter_map(|(i, o)| self.window_rect(o).filter(|w| w.0 == k).map(|w| (i, w.1, w.2, w.3, w.4)))
                 .collect();
             let mut ss = vec![0.0, len];
-            let mut zs = vec![0.0, h];
-            for &(_, s0, s1, z0, z1) in &holes {
+            ss.extend(ceiling.breaks_along(a, b));
+            for &(_, s0, s1, _, _) in &holes {
                 ss.extend([s0, s1]);
-                zs.extend([z0, z1]);
             }
-            for v in [&mut ss, &mut zs] {
-                v.sort_by(f64::total_cmp);
-                v.dedup_by(|x, y| (*x - *y).abs() < 1e-9);
-            }
+            ss.sort_by(f64::total_cmp);
+            ss.dedup_by(|x, y| (*x - *y).abs() < 1e-9);
             for sw in ss.windows(2) {
+                let (t0, t1) = (top(sw[0]), top(sw[1]));
+                let mut zs = vec![0.0, t0.max(t1)];
+                for &(_, s0, s1, z0, z1) in &holes {
+                    if s0 < sw[1] - 1e-9 && s1 > sw[0] + 1e-9 {
+                        zs.extend([z0, z1]);
+                    }
+                }
+                zs.sort_by(f64::total_cmp);
+                zs.dedup_by(|x, y| (*x - *y).abs() < 1e-9);
+                // Points above the wall's top in this stretch: z − top(s) > 0.
+                let above = |q: DVec2| q.y - (t0 + (t1 - t0) * (q.x - sw[0]) / (sw[1] - sw[0]));
+                let level = (t1 - t0).abs() < 1e-9;
                 for zw in zs.windows(2) {
+                    if zw[0] >= t0.max(t1) - 1e-9 {
+                        continue;
+                    }
                     let (sm, zm) = ((sw[0] + sw[1]) / 2.0, (zw[0] + zw[1]) / 2.0);
                     let (surface, rho) = match holes.iter().find(|w| sm > w.1 && sm < w.2 && zm > w.3 && zm < w.4) {
                         Some(w) => (Surface::Opening(w.0), self.openings[w.0].reflectance()),
@@ -352,7 +409,17 @@ impl Scene {
                     };
                     let origin = a.extend(0.0) + dir * sw[0] + DVec3::Z * zw[0];
                     for poly in subdivide(origin, DVec3::Z * (zw[1] - zw[0]), dir * (sw[1] - sw[0]), size) {
-                        patches.extend(Patch::new(surface, face, poly, rho));
+                        if level || zw[1] <= t0.min(t1) + 1e-9 {
+                            patches.extend(Patch::new(surface, face, poly, rho));
+                            continue;
+                        }
+                        // In (s, z) coordinates along the wall, cut to the top.
+                        let sz: Vec<DVec2> = poly.iter().map(|q| DVec2::new((q.truncate() - a).dot(dir2), q.z)).collect();
+                        let cut = crate::ceiling::clip_linear(&sz, above);
+                        if cut.len() >= 3 {
+                            let p: Vec<DVec3> = cut.iter().map(|q| a.extend(0.0) + dir * q.x + DVec3::Z * q.y).collect();
+                            patches.extend(Patch::new(surface, face, p, rho));
+                        }
                     }
                 }
             }
@@ -368,7 +435,7 @@ impl Scene {
                 (c - hx + hy - hz, hz * 2.0, hx * 2.0),
                 (c - hx - hy - hz, hx * 2.0, hz * 2.0),
             ];
-            if c.z + hz.z < h - 1e-6 {
+            if c.z + hz.z < ceiling.at(c.truncate()) - 1e-6 {
                 faces.push((c - hx - hy + hz, hx * 2.0, hy * 2.0));
             }
             if f.elevation > 1e-6 {
@@ -753,6 +820,7 @@ mod tests {
             placement: Placement::Wall { wall, start, end, bottom, top },
             transmittance: 1.0,
             glazed: false,
+            depth: 0.0,
         };
         scene.openings = vec![
             wall(0, 1.0, 3.0, 1.0, 2.2),
@@ -765,6 +833,7 @@ mod tests {
                 placement: Placement::Roof { centre: DVec2::new(4.0, 3.0), size: DVec2::new(2.0, 2.0), rotation_deg: 0.0 },
                 transmittance: 1.0,
                 glazed: false,
+                depth: 0.0,
             },
         ];
         let patches = scene.patches();
