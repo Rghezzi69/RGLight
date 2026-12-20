@@ -4,6 +4,10 @@ Notable changes to RGLight, newest first. Dates are when the version was release
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-20
+
+The first public release. New since 0.1.0, which was not published on its own:
+
 - CAD floor plans: import a DXF drawing, show it behind the plan with its layers, and take
   the room from it by clicking inside an outline or clicking its corners.
 - The plan view zooms with the mouse wheel and pans with the middle button.
@@ -24,6 +28,21 @@ Notable changes to RGLight, newest first. Dates are when the version was release
 - Outside obstructions: buildings and walls outside, drawn and dragged on the plan, shown
   in 3D and listed in the report. They hide the sky and the sun from windows and rooflights,
   and their faces reflect daylight and sunlight in. Project format version 9.
+
+Also included, from 0.1.0:
+
+- Imports any IES LM-63 (1986–2019) or EULUMDAT luminaire file, with polar curves and data.
+- Rectangular, L-shaped and custom rooms with furniture; surface reflectances.
+- Luminaire groups: arrays and individually placed luminaires, with snapping, alignment
+  guides, multi-selection, rotation and arrange tools.
+- Direct and reflected light (radiosity), with large luminaires handled accurately up close.
+- Results: workplane, walls and ceiling, cylindrical illuminance, UGR glare, task areas
+  with surroundings, extra calculation grids, and the EN 12464-1 check.
+- Windows and rooflights: daylight factor under the CIE overcast or uniform sky, and the
+  EN 17037 daylight check.
+- 2D plan and 3D views in false colour, with hover read-outs and image export.
+- PDF reports; undo/redo; projects saved as `.rglight` files.
+- Accuracy checked against analytical test cases modelled on CIE 171:2006 (VALIDATION.md).
 
 ## [0.1.0] - 2026-12-20
 
