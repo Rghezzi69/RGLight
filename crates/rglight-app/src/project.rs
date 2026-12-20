@@ -3,7 +3,7 @@
 //! The original text of every photometric file is embedded, so a project can
 //! be shared on its own and opened anywhere, with no catalogue or plug-in.
 
-use crate::app::Room;
+use crate::app::{Room, RoomEntry};
 use crate::groups::{LegacyLayout, LuminaireGroup};
 use photometry::{parse_eulumdat, parse_ies, Photometry, SourceFormat};
 use serde::{Deserialize, Serialize};
@@ -19,21 +19,41 @@ const OLD_FORMAT_TAG: &str = "lightplan-project";
 /// 4: windows, rooflights and daylight settings.
 /// 5: a DXF floor plan behind the room.
 /// 6: place, date and time for sunlight.
-const VERSION: u32 = 6;
+/// 7: several rooms, each with its own luminaire groups.
+const VERSION: u32 = 7;
 
 #[derive(Serialize, Deserialize)]
 pub struct ProjectFile {
     pub format: String,
     pub version: u32,
     pub app_version: String,
-    pub room: Room,
-    /// Luminaires placed in the room (version 2).
+    /// The rooms (version 7).
     #[serde(default)]
+    pub rooms: Vec<RoomFile>,
+    /// The room that was being edited.
+    #[serde(default)]
+    pub active: usize,
+    /// Versions 1–6: the one room and its luminaires; read for old files, never written.
+    #[serde(default, skip_serializing)]
+    pub room: Option<Room>,
+    #[serde(default, skip_serializing)]
     pub groups: Vec<LuminaireGroup>,
     /// Version 1's single layout; read for old files, never written.
     #[serde(default, skip_serializing)]
     pub layout: Option<LegacyLayout>,
     pub luminaires: Vec<EmbeddedPhotometry>,
+}
+
+/// A room in the file. A floor plan shared with an earlier room is written once: the later
+/// room leaves its drawing out and names that room in `plan_from`.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RoomFile {
+    pub name: String,
+    pub room: Room,
+    pub groups: Vec<LuminaireGroup>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_from: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -66,16 +86,47 @@ impl EmbeddedPhotometry {
 }
 
 impl ProjectFile {
-    pub fn new(room: Room, groups: Vec<LuminaireGroup>, luminaires: Vec<EmbeddedPhotometry>) -> Self {
+    pub fn new(rooms: Vec<RoomEntry>, active: usize, luminaires: Vec<EmbeddedPhotometry>) -> Self {
+        let mut files: Vec<RoomFile> = Vec::with_capacity(rooms.len());
+        for e in rooms {
+            let mut f = RoomFile { name: e.name, room: e.room, groups: e.groups, plan_from: None };
+            if let Some(u) = &mut f.room.underlay {
+                let shared = files.iter().position(|g| g.plan_from.is_none() && g.room.underlay.as_ref().is_some_and(|v| v.data == u.data));
+                if let Some(j) = shared {
+                    u.data = Default::default();
+                    f.plan_from = Some(j);
+                }
+            }
+            files.push(f);
+        }
         Self {
             format: FORMAT_TAG.into(),
             version: VERSION,
             app_version: env!("CARGO_PKG_VERSION").into(),
-            room,
-            groups,
+            rooms: files,
+            active,
+            room: None,
+            groups: Vec::new(),
             layout: None,
             luminaires,
         }
+    }
+
+    /// The rooms, with shared floor plans put back.
+    pub fn take_rooms(&mut self) -> Vec<RoomEntry> {
+        let files = std::mem::take(&mut self.rooms);
+        let mut out: Vec<RoomEntry> = Vec::with_capacity(files.len());
+        for (k, f) in files.into_iter().enumerate() {
+            let mut room = f.room;
+            if let (Some(j), Some(u)) = (f.plan_from.filter(|&j| j < k), room.underlay.as_mut())
+                && let Some(src) = out[j].room.underlay.as_ref()
+            {
+                u.data = src.data.clone();
+            }
+            let name = if f.name.trim().is_empty() { format!("Room {}", k + 1) } else { f.name };
+            out.push(RoomEntry { name, room, groups: f.groups });
+        }
+        out
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -105,6 +156,12 @@ impl ProjectFile {
         {
             project.groups.push(old.into());
         }
+        // Versions 1–6 hold one room.
+        if project.rooms.is_empty() {
+            let room = project.room.take().unwrap_or_default();
+            project.rooms.push(RoomFile { name: "Room 1".into(), room, groups: std::mem::take(&mut project.groups), plan_from: None });
+            project.active = 0;
+        }
         Ok(project)
     }
 }
@@ -123,17 +180,19 @@ mod tests {
         let room = Room { length: 12.5, ..Room::default() };
         let groups = vec![LuminaireGroup { luminaire: Some(0), rows: 4, ..LuminaireGroup::default() }];
         let project = ProjectFile::new(
-            room.clone(),
-            groups.clone(),
+            vec![RoomEntry { name: "Office".into(), room: room.clone(), groups: groups.clone() }],
+            0,
             vec![EmbeddedPhotometry::new("d.ies".into(), SourceFormat::Ies, text)],
         );
         let dir = std::env::temp_dir().join(format!("rglight-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.rglight");
         project.save(&path).unwrap();
-        let back = ProjectFile::load(&path).unwrap();
+        let mut back = ProjectFile::load(&path).unwrap();
         std::fs::remove_dir_all(&dir).ok();
-        assert!(back.room == room && back.groups == groups);
+        let rooms = back.take_rooms();
+        assert_eq!(rooms.len(), 1);
+        assert!(rooms[0].name == "Office" && rooms[0].room == room && rooms[0].groups == groups);
         let p = back.luminaires[0].parse().unwrap();
         assert!(p.max_candela() > 0.0);
     }
@@ -142,8 +201,62 @@ mod tests {
     fn missing_fields_take_defaults() {
         let json = r#"{"format":"rglight-project","version":2,"app_version":"0","room":{"length":9},"luminaires":[]}"#;
         let p: ProjectFile = serde_json::from_str(json).unwrap();
-        assert_eq!(p.room.length, 9.0);
-        assert_eq!(p.room.height, Room::default().height);
+        let room = p.room.unwrap();
+        assert_eq!(room.length, 9.0);
+        assert_eq!(room.height, Room::default().height);
+    }
+
+    fn save_and_load(project: &ProjectFile, tag: &str) -> ProjectFile {
+        let dir = std::env::temp_dir().join(format!("rglight-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.rglight");
+        project.save(&path).unwrap();
+        let back = ProjectFile::load(&path).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        back
+    }
+
+    #[test]
+    fn several_rooms_round_trip_and_share_one_floor_plan() {
+        use crate::underlay::{PlanData, Shared, Underlay};
+        let data = Shared(std::sync::Arc::new(PlanData { layers: vec!["A-WALL".into()], ..PlanData::default() }));
+        let plan = |offset: [f64; 2]| Some(Underlay { file_name: "f.dxf".into(), data: data.clone(), offset, visible: vec![true], ..Underlay::default() });
+        let rooms = vec![
+            RoomEntry { name: "Office 1".into(), room: Room { length: 5.0, underlay: plan([0.0, 0.0]), ..Room::default() }, groups: vec![LuminaireGroup::default()] },
+            RoomEntry { name: "Office 2".into(), room: Room { length: 7.0, underlay: plan([-6.0, 0.0]), ..Room::default() }, groups: Vec::new() },
+            RoomEntry { name: "Store".into(), room: Room { length: 3.0, ..Room::default() }, groups: Vec::new() },
+        ];
+        let project = ProjectFile::new(rooms.clone(), 1, Vec::new());
+        let json = serde_json::to_string(&project).unwrap();
+        assert_eq!(json.matches("A-WALL").count(), 1, "the drawing is written once");
+        assert_eq!(project.rooms[1].plan_from, Some(0));
+
+        let mut back = save_and_load(&project, "rooms");
+        assert_eq!(back.active, 1);
+        let got = back.take_rooms();
+        assert_eq!(got.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Office 1", "Office 2", "Store"]);
+        assert_eq!(got[0].groups.len(), 1);
+        assert_eq!((got[1].room.length, got[2].room.length), (7.0, 3.0));
+        let (u0, u1) = (got[0].room.underlay.as_ref().unwrap(), got[1].room.underlay.as_ref().unwrap());
+        assert_eq!(u1.data.0.layers, ["A-WALL"], "the shared drawing is put back");
+        assert_eq!(u0.data, u1.data, "and shared again, not copied");
+        assert_eq!(u1.offset, [-6.0, 0.0]);
+        assert!(got[2].room.underlay.is_none());
+    }
+
+    #[test]
+    fn a_one_room_file_opens_as_one_room() {
+        let json = r#"{"format":"rglight-project","version":6,"app_version":"0.1.0","room":{"length":11},
+            "groups":[{"name":"Array 1","rows":2}],"luminaires":[]}"#;
+        let dir = std::env::temp_dir().join(format!("rglight-v6-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.rglight");
+        std::fs::write(&path, json).unwrap();
+        let mut p = ProjectFile::load(&path).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let rooms = p.take_rooms();
+        assert_eq!(rooms.len(), 1);
+        assert_eq!((rooms[0].name.as_str(), rooms[0].room.length, rooms[0].groups.len()), ("Room 1", 11.0, 1));
     }
 }
 
@@ -159,9 +272,10 @@ mod legacy_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("old.rglight");
         std::fs::write(&path, json).unwrap();
-        let p = ProjectFile::load(&path).unwrap();
+        let mut p = ProjectFile::load(&path).unwrap();
         std::fs::remove_dir_all(&dir).ok();
-        assert_eq!(p.groups.len(), 1);
-        assert_eq!((p.groups[0].rows, p.groups[0].cols, p.groups[0].luminaire), (3, 4, Some(0)));
+        let g = &p.take_rooms()[0].groups;
+        assert_eq!(g.len(), 1);
+        assert_eq!((g[0].rows, g[0].cols, g[0].luminaire), (3, 4, Some(0)));
     }
 }

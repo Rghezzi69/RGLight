@@ -86,6 +86,8 @@ pub struct Report {
     y: f32,
     m: Metrics,
     title: String,
+    /// Name of the room whose pages are being laid out, put before each heading.
+    room: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -113,7 +115,7 @@ fn cell(s: impl Into<String>) -> Cell {
 
 impl Report {
     fn new(title: &str) -> Self {
-        Self { pages: Vec::new(), y: MARGIN, m: Metrics::new(), title: title.to_string() }
+        Self { pages: Vec::new(), y: MARGIN, m: Metrics::new(), title: title.to_string(), room: None }
     }
 
     fn page(&mut self) {
@@ -158,7 +160,11 @@ impl Report {
     fn heading(&mut self, s: &str) {
         self.ensure(60.0);
         self.y += 8.0;
-        self.text(MARGIN, self.y + 16.0, 16.0, s, ACCENT);
+        let s = match &self.room {
+            Some(room) => format!("{room} · {s}"),
+            None => s.to_string(),
+        };
+        self.text(MARGIN, self.y + 16.0, 16.0, &s, ACCENT);
         self.y += 24.0;
         self.path(vec![(MARGIN, self.y), (W - MARGIN, self.y)], false, None, Some((ACCENT, 0.8, false)));
         self.y += 12.0;
@@ -269,32 +275,132 @@ impl Report {
     }
 }
 
-/// Lay out the whole report for the current project and results.
+/// Lay out the whole report for the room on screen and its results.
 pub fn layout(app: &RGLightApp, project_name: &str, date: &str) -> Report {
-    let mut r = Report::new(project_name);
-    cover(&mut r, app, project_name, date);
-    project_data(&mut r, app);
-    if app.result.is_some() {
-        plan_page(&mut r, app, Layer::Electric);
-        results(&mut r, app);
-    }
-    if app.daylight.is_some() {
-        plan_page(&mut r, app, Layer::DaylightFactor);
-        daylight_results(&mut r, app);
-    }
-    if app.sun.is_some() {
-        plan_page(&mut r, app, Layer::Sunlight);
-        sun_results(&mut r, app);
-    }
-    datasheets(&mut r, app);
-    notes(&mut r, app);
-    r.footers();
-    r
+    let mut b = Builder::new(project_name);
+    b.add_room(app, None);
+    b.finish(app, project_name, date)
 }
 
-/// Write the report as PDF bytes.
+/// Write the report for the room on screen as PDF bytes.
 pub fn build(app: &RGLightApp, project_name: &str, date: &str) -> Result<Vec<u8>, String> {
     to_pdf(&layout(app, project_name, date), project_name)
+}
+
+/// Write a laid-out report as PDF bytes.
+pub fn to_pdf_bytes(r: &Report, project_name: &str) -> Result<Vec<u8>, String> {
+    to_pdf(r, project_name)
+}
+
+/// What the cover says about one room.
+struct RoomPart {
+    name: Option<String>,
+    rows: Vec<(&'static str, String)>,
+    area: f64,
+    luminaires: usize,
+    watts: Option<f64>,
+    avg: Option<(f64, f64)>,
+    /// EN 12464-1 requirements met and checked.
+    checks: Option<(usize, usize)>,
+}
+
+/// Builds a report room by room: each room's pages are added with its results on
+/// screen, then `finish` puts the cover first and adds the data sheets and notes.
+pub struct Builder {
+    r: Report,
+    parts: Vec<RoomPart>,
+    used: Vec<usize>,
+    reflected: (bool, bool),
+    daylight: bool,
+    sun: bool,
+}
+
+impl Builder {
+    pub fn new(project_name: &str) -> Self {
+        Self { r: Report::new(project_name), parts: Vec::new(), used: Vec::new(), reflected: (false, false), daylight: false, sun: false }
+    }
+
+    /// Add the pages of the room the app is showing; `name` labels them when the
+    /// project has several rooms.
+    pub fn add_room(&mut self, app: &RGLightApp, name: Option<&str>) {
+        let r = &mut self.r;
+        r.room = name.map(str::to_string);
+        project_data(r, app);
+        if app.result.is_some() {
+            plan_page(r, app, Layer::Electric);
+            results(r, app);
+        }
+        if app.daylight.is_some() {
+            plan_page(r, app, Layer::DaylightFactor);
+            daylight_results(r, app);
+        }
+        if app.sun.is_some() {
+            plan_page(r, app, Layer::Sunlight);
+            sun_results(r, app);
+        }
+        r.room = None;
+        self.used.extend(app.groups.iter().filter(|g| g.enabled).filter_map(|g| g.luminaire));
+        if app.room.interreflections {
+            self.reflected.0 = true;
+        } else {
+            self.reflected.1 = true;
+        }
+        self.daylight |= app.daylight.is_some();
+        self.sun |= app.sun.is_some();
+        self.parts.push(room_part(app, name));
+    }
+
+    /// The cover first, then the luminaire data sheets and the calculation notes.
+    pub fn finish(mut self, app: &RGLightApp, project_name: &str, date: &str) -> Report {
+        let mut front = Report::new(project_name);
+        cover(&mut front, app, &self.parts, project_name, date);
+        self.r.pages.splice(0..0, front.pages);
+        self.used.sort_unstable();
+        self.used.dedup();
+        datasheets(&mut self.r, app, &self.used);
+        notes(&mut self.r, self.reflected, self.daylight, self.sun);
+        self.r.footers();
+        self.r
+    }
+}
+
+fn room_part(app: &RGLightApp, name: Option<&str>) -> RoomPart {
+    let lum_count = app.luminaires.len();
+    let mut rows: Vec<(&'static str, String)> = Vec::new();
+    rows.push(("Room", format!("{:.1} m² floor, {:.2} m high", app.floor_area, app.room.height)));
+    rows.push(("Luminaires", format!("{lum_count} in {} group(s)", app.groups.iter().filter(|g| g.enabled).count())));
+    if let Some(res) = &app.result {
+        rows.push(("Workplane Ē", format!("{:.0} lx (U₀ {:.2}, Emin {:.0} lx)", res.stats.avg, res.stats.u0, res.stats.min)));
+    }
+    let w = watts(app);
+    if let Some(w) = w {
+        rows.push(("Power", format!("{w:.0} W, {:.2} W/m²", w / app.floor_area.max(1e-9))));
+    }
+    if let Some(u) = app.more.as_ref().and_then(|m| m.worst_ugr.as_ref()).and_then(|u| u.ugr.value()) {
+        rows.push(("Highest UGR", format!("{u:.1}")));
+    }
+    if let Some(d) = &app.daylight {
+        rows.push(("Daylight factor", format!("average {:.2} %, {:.2} % over half the area", d.grid.stats.avg, d.over_half)));
+    }
+    if let Some(s) = &app.sun {
+        let i = &app.room.sun;
+        rows.push(("Sunlight", format!("{} {}: average {:.0} lx, {:.0} % in direct sun", i.date_text(), crate::sunlight::clock(i.hour), s.grid.stats.avg, s.sunlit * 100.0)));
+    }
+    let checks = app.result.is_some().then(|| {
+        let checks = standards::check(&crate::results::requirement(app), &crate::results::achieved(app));
+        let met = checks.iter().filter(|c| c.outcome == Outcome::Pass).count();
+        let made = checks.iter().filter(|c| c.outcome != Outcome::Unknown).count();
+        (met, made)
+    });
+    RoomPart {
+        name: name.map(str::to_string),
+        rows,
+        area: app.floor_area,
+        luminaires: lum_count,
+        watts: w,
+        avg: app.result.as_ref().map(|res| (res.stats.avg, res.stats.u0)),
+        checks,
+    }
 }
 
 fn to_pdf(r: &Report, title: &str) -> Result<Vec<u8>, String> {
@@ -350,42 +456,90 @@ fn to_pdf(r: &Report, title: &str) -> Result<Vec<u8>, String> {
 
 // ---------------------------------------------------------------- sections
 
-fn cover(r: &mut Report, app: &RGLightApp, name: &str, date: &str) {
+fn cover(r: &mut Report, app: &RGLightApp, parts: &[RoomPart], name: &str, date: &str) {
     r.page();
     r.rect(0.0, 0.0, W, 8.0, Some(ACCENT), None);
     r.text(MARGIN, 150.0, 12.0, "LIGHTING DESIGN REPORT", ACCENT);
     r.text(MARGIN, 185.0, 26.0, name, BLACK);
-    r.text(MARGIN, 210.0, 11.0, &format!("{} · {date}", standards::task_label(&app.room.task)), GREY);
+    let what = if parts.len() > 1 { format!("{} rooms", parts.len()) } else { standards::task_label(&app.room.task) };
+    r.text(MARGIN, 210.0, 11.0, &format!("{what} · {date}"), GREY);
     r.y = 250.0;
+    if parts.len() > 1 {
+        rooms_summary(r, parts);
+    } else if let Some(part) = parts.first() {
+        room_summary(r, part);
+    }
+    r.para(
+        "Calculated with RGLight, free and open-source lighting design software. Results are maintained \
+         values (including the maintenance factor) unless stated otherwise.",
+        8.5,
+        GREY,
+    );
+}
 
-    // Key results.
-    let lum_count = app.luminaires.len();
-    let mut rows: Vec<(&str, String)> = Vec::new();
-    rows.push(("Room", format!("{:.1} m² floor, {:.2} m high", app.floor_area, app.room.height)));
-    rows.push(("Luminaires", format!("{lum_count} in {} group(s)", app.groups.iter().filter(|g| g.enabled).count())));
-    if let Some(res) = &app.result {
-        rows.push(("Workplane Ē", format!("{:.0} lx (U₀ {:.2}, Emin {:.0} lx)", res.stats.avg, res.stats.u0, res.stats.min)));
+/// The cover of a project with several rooms: a table of rooms and the totals.
+fn rooms_summary(r: &mut Report, parts: &[RoomPart]) {
+    r.subheading("Rooms");
+    let rows: Vec<Vec<Cell>> = parts
+        .iter()
+        .map(|p| {
+            let verdict = match p.checks {
+                Some((met, made)) if met == made => (format!("met ({met}/{made})"), Some(PASS)),
+                Some((met, made)) => (format!("NOT met ({met}/{made})"), Some(FAIL)),
+                None => ("–".into(), None),
+            };
+            vec![
+                cell(p.name.clone().unwrap_or_default()),
+                cell(format!("{:.1}", p.area)),
+                cell(p.luminaires.to_string()),
+                cell(p.avg.map_or("–".into(), |(e, _)| format!("{e:.0}"))),
+                cell(p.avg.map_or("–".into(), |(_, u)| format!("{u:.2}"))),
+                cell(p.watts.map_or("–".into(), |w| format!("{:.2}", w / p.area.max(1e-9)))),
+                verdict,
+            ]
+        })
+        .collect();
+    r.table(
+        &[
+            col("Room", 130.0, Align::Left),
+            col("Area m²", 55.0, Align::Right),
+            col("Luminaires", 60.0, Align::Right),
+            col("Ē lx", 45.0, Align::Right),
+            col("U₀", 40.0, Align::Right),
+            col("W/m²", 45.0, Align::Right),
+            col("EN 12464-1", 120.0, Align::Left),
+        ],
+        &rows,
+    );
+    let area: f64 = parts.iter().map(|p| p.area).sum();
+    let count: usize = parts.iter().map(|p| p.luminaires).sum();
+    let mut totals: Vec<(&str, String)> = vec![("Total floor area", format!("{area:.1} m²")), ("Total luminaires", count.to_string())];
+    let w: f64 = parts.iter().filter_map(|p| p.watts).sum();
+    if w > 0.0 {
+        totals.push(("Total power", format!("{w:.0} W, {:.2} W/m²", w / area.max(1e-9))));
     }
-    if let Some(w) = watts(app) {
-        rows.push(("Power", format!("{w:.0} W, {:.2} W/m²", w / app.floor_area.max(1e-9))));
+    r.y += 6.0;
+    r.pairs(&totals);
+    let checked: Vec<_> = parts.iter().filter_map(|p| p.checks).collect();
+    if !checked.is_empty() {
+        let ok = checked.iter().filter(|(met, made)| met == made).count();
+        let all = ok == checked.len();
+        let colour = if all { PASS } else { FAIL };
+        r.y += 6.0;
+        r.rect(MARGIN, r.y, W - 2.0 * MARGIN, 40.0, None, Some((colour, 1.2, false)));
+        let verdict = if all { "All EN 12464-1 checks met in every room".to_string() } else { "Not all EN 12464-1 checks are met".to_string() };
+        r.text(MARGIN + 12.0, r.y + 17.0, 12.0, &verdict, colour);
+        r.text(MARGIN + 12.0, r.y + 32.0, 9.0, &format!("{ok} of {} rooms meet every requirement · details on each room's results page", checked.len()), GREY);
+        r.y += 52.0;
     }
-    if let Some(u) = app.more.as_ref().and_then(|m| m.worst_ugr.as_ref()).and_then(|u| u.ugr.value()) {
-        rows.push(("Highest UGR", format!("{u:.1}")));
-    }
-    if let Some(d) = &app.daylight {
-        rows.push(("Daylight factor", format!("average {:.2} %, {:.2} % over half the area", d.grid.stats.avg, d.over_half)));
-    }
-    if let Some(s) = &app.sun {
-        let i = &app.room.sun;
-        rows.push(("Sunlight", format!("{} {}: average {:.0} lx, {:.0} % in direct sun", i.date_text(), crate::sunlight::clock(i.hour), s.grid.stats.avg, s.sunlit * 100.0)));
-    }
+}
+
+/// The cover of a one-room project: its key results and the EN 12464-1 verdict.
+fn room_summary(r: &mut Report, part: &RoomPart) {
+    let rows = &part.rows;
     r.subheading("Summary");
-    r.pairs(&rows);
-
-    if app.result.is_some() {
-        let checks = standards::check(&crate::results::requirement(app), &crate::results::achieved(app));
-        let met = checks.iter().filter(|c| c.outcome == Outcome::Pass).count();
-        let made = checks.iter().filter(|c| c.outcome != Outcome::Unknown).count();
+    r.pairs(rows);
+    if let Some((met, made)) = part.checks {
         let ok = met == made;
         let colour = if ok { PASS } else { FAIL };
         r.y += 6.0;
@@ -395,12 +549,6 @@ fn cover(r: &mut Report, app: &RGLightApp, name: &str, date: &str) {
         r.text(MARGIN + 12.0, r.y + 32.0, 9.0, &format!("{met} of {made} requirements met · details on the results page"), GREY);
         r.y += 52.0;
     }
-    r.para(
-        "Calculated with RGLight, free and open-source lighting design software. Results are maintained \
-         values (including the maintenance factor) unless stated otherwise.",
-        8.5,
-        GREY,
-    );
 }
 
 fn project_data(r: &mut Report, app: &RGLightApp) {
@@ -884,14 +1032,9 @@ fn results(r: &mut Report, app: &RGLightApp) {
     r.table(&[col("Requirement", 205.0, Align::Left), col("Required", 95.0, Align::Right), col("Achieved", 95.0, Align::Right), col("Result", 100.0, Align::Right)], &rows);
 }
 
-fn datasheets(r: &mut Report, app: &RGLightApp) {
-    let used: Vec<usize> = {
-        let mut v: Vec<usize> = app.groups.iter().filter(|g| g.enabled).filter_map(|g| g.luminaire).collect();
-        v.sort_unstable();
-        v.dedup();
-        v
-    };
-    for i in used {
+/// A data sheet for each luminaire type in `used` (indices into the library).
+fn datasheets(r: &mut Report, app: &RGLightApp, used: &[usize]) {
+    for &i in used {
         let Some(entry) = app.library.get(i) else { continue };
         let p = &entry.photometry;
         r.page();
@@ -959,17 +1102,25 @@ fn polar(r: &mut Report, cx: f32, cy: f32, radius: f32, p: &Photometry) {
     r.text(cx + radius + 30.0, cy - radius + 24.0, 8.5, "C90 / C270 (dashed)", Rgb(50, 100, 210));
 }
 
-fn notes(r: &mut Report, app: &RGLightApp) {
+/// `reflected`: whether some rooms include reflected light, and whether some do not.
+fn notes(r: &mut Report, reflected: (bool, bool), daylight: bool, sun: bool) {
     r.ensure(200.0);
     r.heading("Calculation notes");
-    let method = if app.room.interreflections {
-        "Illuminance is the sum of direct light from each luminaire (from its photometric file) and light reflected \
-         between the room surfaces, furniture included, found with the radiosity method on diffuse surfaces."
-    } else {
-        "Illuminance is direct light only: light reflected from the room surfaces is not included, so results are lower than in practice."
-    };
+    if reflected.0 {
+        let s = "Illuminance is the sum of direct light from each luminaire (from its photometric file) and light reflected \
+                 between the room surfaces, furniture included, found with the radiosity method on diffuse surfaces.";
+        r.para(s, 9.0, BLACK);
+    }
+    if reflected.1 {
+        let s = if reflected.0 {
+            "In rooms where reflected light is switched off (see each room's project data), illuminance is direct light only, \
+             so results there are lower than in practice."
+        } else {
+            "Illuminance is direct light only: light reflected from the room surfaces is not included, so results are lower than in practice."
+        };
+        r.para(s, 9.0, BLACK);
+    }
     for s in [
-        method,
         "Each luminaire is a point source with its measured intensity distribution when the point is more than five times its \
          luminous size away; nearer, its luminous opening is split into small cells so that light close to large luminaires is correct.",
         "Values are maintained illuminance: initial values multiplied by the maintenance factor given on the project data page.",
@@ -983,7 +1134,7 @@ fn notes(r: &mut Report, app: &RGLightApp) {
     ] {
         r.para(s, 9.0, BLACK);
     }
-    if app.daylight.is_some() {
+    if daylight {
         for s in [
             "The daylight factor is the illuminance indoors as a percentage of that on an unobstructed horizontal plane \
              outdoors under the same overcast sky, without sunlight. It adds light from the sky seen through the openings, \
@@ -996,7 +1147,7 @@ fn notes(r: &mut Report, app: &RGLightApp) {
             r.para(s, 9.0, BLACK);
         }
     }
-    if app.sun.is_some() {
+    if sun {
         for s in [
             "Sunlight is calculated for one moment. The sun's position follows the NOAA solar calculator (accurate to about \
              0.01°; atmospheric refraction is not added). Outdoor light follows the IES daylight availability model for the \
@@ -1178,6 +1329,102 @@ mod tests {
         assert!(to_pdf(&r, "Test project").unwrap().starts_with(b"%PDF-"));
     }
 
+    fn texts(r: &Report) -> Vec<String> {
+        r.pages
+            .iter()
+            .flatten()
+            .filter_map(|op| match op {
+                Op::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rooms_are_kept_apart_and_undo_covers_every_room() {
+        let mut app = sample_app();
+        let first_len = app.room.length;
+        app.add_room();
+        assert_eq!((app.rooms.len(), app.active_room, app.room_name()), (2, 1, "Room 2"));
+        app.track_history(false);
+        assert_eq!(app.history.undo_label(), Some("add room"));
+        assert_eq!(app.groups.len(), 1, "a new room starts with an array of the current luminaire");
+        app.room.length = 4.0;
+        app.track_history(false);
+        app.switch_room(0);
+        assert_eq!(app.room.length, first_len, "each room keeps its own size");
+        app.track_history(false);
+        assert!(app.history.undo_label() == Some("edit room"), "switching rooms is not an undo step");
+        app.switch_room(1);
+        assert_eq!(app.room.length, 4.0);
+        app.undo();
+        assert_eq!(app.room.length, crate::app::Room::default().length, "undo puts back the edit in room 2");
+        app.undo();
+        assert_eq!(app.rooms.len(), 1, "and then removes the added room");
+        assert_eq!(app.room.length, first_len);
+        app.redo();
+        app.redo();
+        assert_eq!((app.rooms.len(), app.active_room, app.room.length), (2, 1, 4.0));
+    }
+
+    #[test]
+    fn other_rooms_on_the_same_plan_are_placed_in_this_room_s_coordinates() {
+        use crate::underlay::{PlanData, Shared, Underlay};
+        let mut app = sample_app();
+        app.room.underlay = Some(Underlay { data: Shared(std::sync::Arc::new(PlanData::default())), ..Underlay::default() });
+        let (l, w) = (app.room.length, app.room.width);
+        app.add_room();
+        assert!(app.room.underlay.is_some(), "a new room keeps the floor plan");
+        assert_eq!(app.plan_tool, crate::app::PlanTool::Trace, "and starts picking it from the plan");
+        // This room's corner is 12 m right of the first room's corner on the drawing.
+        app.room.underlay.as_mut().unwrap().offset = [-12.0, 0.0];
+        let others = app.other_rooms_on_plan();
+        assert_eq!(others.len(), 1);
+        let (lo, hi) = crate::app::bounds(&others[0].1);
+        assert!((lo - DVec2::new(-12.0, 0.0)).length() < 1e-9 && (hi - DVec2::new(l - 12.0, w)).length() < 1e-9, "{lo} {hi}");
+        // A room with another drawing is not shown.
+        app.room.underlay = Some(Underlay { data: Shared(std::sync::Arc::new(PlanData::default())), ..Underlay::default() });
+        assert!(app.other_rooms_on_plan().is_empty());
+    }
+
+    #[test]
+    fn removing_a_luminaire_type_updates_every_room() {
+        let mut app = sample_app();
+        app.add_room();
+        app.switch_room(0);
+        assert_eq!(app.rooms[1].groups[0].luminaire, Some(0));
+        app.remove_library_entry(0);
+        assert_eq!(app.rooms[1].groups[0].luminaire, None);
+    }
+
+    #[test]
+    fn report_of_several_rooms_has_a_room_table_and_each_room_s_pages() {
+        let mut app = sample_app();
+        app.rooms[0].name = "Office".into();
+        app.add_room();
+        app.rooms[1].name = "Meeting room".into();
+        app.room.length = 5.0;
+        app.room.width = 4.0;
+        app.switch_room(0);
+        let pdf = app.report_pdf("Two rooms", "2026-12-20").unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+        assert_eq!(app.active_room, 0, "the room being edited is put back");
+
+        let mut b = Builder::new("Two rooms");
+        for k in 0..2 {
+            app.swap_room(k);
+            app.recalculate_now();
+            let name = app.rooms[k].name.clone();
+            b.add_room(&app, Some(&name));
+        }
+        let all = texts(&b.finish(&app, "Two rooms", "2026-12-20"));
+        for needle in ["2 rooms", "Total floor area", "Office · Project data", "Office · Results", "Meeting room · Project data", "Meeting room · Plan: illuminance", "Meeting room · Results", "Calculation notes"] {
+            assert!(all.iter().any(|t| t.contains(needle)), "missing {needle}");
+        }
+        assert_eq!(all.iter().filter(|t| t.starts_with("Luminaire data")).count(), 1, "one data sheet per luminaire type");
+        assert!(all.iter().any(|t| t == "20.0"), "the meeting room's area is in the room table");
+    }
+
     /// Manual check of a room taken from a DXF floor plan, with its windows found:
     /// `RGLIGHT_REPORT_DXF=plan.dxf RGLIGHT_REPORT_AT=14,3 RGLIGHT_REPORT_OUT=x.pdf cargo test -p rglight-app export_floor_plan -- --ignored`
     /// (RGLIGHT_REPORT_AT: a point inside the room's outline, in metres from the drawing's lower-left corner).
@@ -1185,18 +1432,29 @@ mod tests {
     #[ignore]
     fn export_floor_plan() {
         let dxf = std::env::var("RGLIGHT_REPORT_DXF").expect("RGLIGHT_REPORT_DXF");
-        let at: Vec<f64> = std::env::var("RGLIGHT_REPORT_AT").expect("RGLIGHT_REPORT_AT").split(',').map(|v| v.trim().parse().unwrap()).collect();
         let out = std::env::var("RGLIGHT_REPORT_OUT").expect("RGLIGHT_REPORT_OUT");
         let ies = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/LP-DL150_downlight.ies");
         let mut app = RGLightApp::with_files(vec![ies.into(), dxf.into()]);
-        let u = app.room.underlay.clone().expect("floor plan imported");
-        let outline = u.closed_outline_at(DVec2::new(at[0], at[1])).expect("a closed outline at that point");
-        eprintln!("{}", crate::underlay::use_as_room(&mut app.room, &outline).unwrap());
+        let points = std::env::var("RGLIGHT_REPORT_AT").expect("RGLIGHT_REPORT_AT");
+        for (k, at) in points.split(';').enumerate() {
+            let at: Vec<f64> = at.split(',').map(|v| v.trim().parse().unwrap()).collect();
+            if k > 0 {
+                app.add_room();
+            }
+            let u = app.room.underlay.clone().expect("floor plan imported");
+            // Points are in metres from the drawing's lower-left corner; the room may have moved it.
+            let at = DVec2::new(at[0] + u.offset[0], at[1] + u.offset[1]);
+            let outline = u.closed_outline_at(at).expect("a closed outline at that point");
+            eprintln!("{}", crate::underlay::use_as_room(&mut app.room, &outline).unwrap());
+            app.recalculate_now();
+            app.find_windows_in_plan();
+            eprintln!("{:?}", app.log.last());
+        }
         app.recalculate_now();
-        app.find_windows_in_plan();
-        eprintln!("{:?}", app.log.last());
-        app.recalculate_now();
-        std::fs::write(out, build(&app, "Floor plan test", &today()).unwrap()).unwrap();
+        if let Ok(project) = std::env::var("RGLIGHT_PROJECT_OUT") {
+            app.write_project(std::path::Path::new(&project)).unwrap();
+        }
+        std::fs::write(out, app.report_pdf("Floor plan test", &today()).unwrap()).unwrap();
     }
 
     /// Manual check: `RGLIGHT_REPORT_PROJECT=x.rglight RGLIGHT_REPORT_OUT=x.pdf cargo test -p rglight-app export_project -- --ignored`

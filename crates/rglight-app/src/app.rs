@@ -1,5 +1,5 @@
 use crate::groups::{Arrangement, LuminaireGroup, PanelContext};
-use crate::history::{History, Snapshot};
+use crate::history::{History, Live, Snapshot};
 use crate::project::{EmbeddedPhotometry, ProjectFile, EXTENSION, OLD_EXTENSION};
 use crate::room::{FurnitureItem, RoomShape, EXAMPLE_OUTLINE};
 use crate::view3d::View3d;
@@ -14,6 +14,13 @@ use photometry::{decode_text, parse_eulumdat, parse_ies, PhotometricType, Photom
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// The project as on screen, borrowing only the fields it needs (so `self.history` stays free).
+macro_rules! live {
+    ($s:expr) => {
+        Live { room: &$s.room, groups: &$s.groups, library: &$s.library, rooms: &$s.rooms, active: $s.active_room }
+    };
+}
 
 pub struct LibraryEntry {
     pub path: PathBuf,
@@ -97,6 +104,21 @@ impl Default for Room {
     }
 }
 
+/// One room of a project: its shape and settings, and the luminaires in it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoomEntry {
+    pub name: String,
+    pub room: Room,
+    pub groups: Vec<LuminaireGroup>,
+}
+
+impl Default for RoomEntry {
+    fn default() -> Self {
+        Self { name: "Room 1".into(), room: Room::default(), groups: Vec::new() }
+    }
+}
+
 /// What the plan and 3D views colour the surfaces by.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Layer {
@@ -166,6 +188,10 @@ pub struct RGLightApp {
     pub selected: Option<usize>,
     pub room: Room,
     pub groups: Vec<LuminaireGroup>,
+    /// Every room of the project. The one being edited is `rooms[active_room]`, whose live
+    /// copy is `room` and `groups` (its own room and groups are out of date meanwhile).
+    pub rooms: Vec<RoomEntry>,
+    pub active_room: usize,
     /// Group that receives luminaires placed on the plan.
     pub active_group: Option<usize>,
     /// Group whose editor should open (set by clicking a luminaire on the plan).
@@ -262,6 +288,8 @@ impl RGLightApp {
             grid: CalcGrid::horizontal(room.length, room.width, room.workplane, room.margin, room.spacing),
             room,
             groups: Vec::new(),
+            rooms: vec![RoomEntry::default()],
+            active_room: 0,
             active_group: None,
             open_group: None,
             luminaire_source: Vec::new(),
@@ -325,6 +353,8 @@ impl RGLightApp {
         self.selected = None;
         self.room = Room::default();
         self.groups.clear();
+        self.rooms = vec![RoomEntry::default()];
+        self.active_room = 0;
         self.active_group = None;
         self.plan_tool = PlanTool::Select;
         self.project_path = None;
@@ -346,15 +376,178 @@ impl RGLightApp {
         self.log.push((true, "New project".into()));
     }
 
+    /// The project as on screen, for the undo history.
+    pub fn live(&self) -> Live<'_> {
+        live!(self)
+    }
+
     pub fn snapshot(&self) -> Snapshot {
-        Snapshot::of(&self.room, &self.groups, &self.library)
+        self.live().snapshot()
+    }
+
+    /// Every room with the one being edited brought up to date.
+    pub fn rooms_synced(&self) -> Vec<RoomEntry> {
+        let mut rooms = self.rooms.clone();
+        if let Some(e) = rooms.get_mut(self.active_room) {
+            e.room = self.room.clone();
+            e.groups = self.groups.clone();
+        }
+        rooms
+    }
+
+    /// Remove luminaire type `i` from the library; groups in every room that used it
+    /// are left without a type.
+    pub fn remove_library_entry(&mut self, i: usize) {
+        if i >= self.library.len() {
+            return;
+        }
+        self.library.remove(i);
+        let fix = |sel: &mut Option<usize>| {
+            *sel = match *sel {
+                Some(s) if s == i => None,
+                Some(s) if s > i => Some(s - 1),
+                other => other,
+            }
+        };
+        fix(&mut self.selected);
+        for g in self.groups.iter_mut().chain(self.rooms.iter_mut().flat_map(|e| e.groups.iter_mut())) {
+            fix(&mut g.luminaire);
+        }
+    }
+
+    /// The other rooms taken from the same floor plan, as (name, outline) in this
+    /// room's coordinates, so the plan can show them around this one.
+    pub fn other_rooms_on_plan(&self) -> Vec<(String, Vec<DVec2>)> {
+        let Some(u) = &self.room.underlay else { return Vec::new() };
+        self.rooms
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| *k != self.active_room)
+            .filter_map(|(_, e)| {
+                let v = e.room.underlay.as_ref().filter(|v| v.data == u.data && v.unit == u.unit)?;
+                let shift = DVec2::new(u.offset[0] - v.offset[0], u.offset[1] - v.offset[1]);
+                let outline = crate::room::outline(&e.room).ok()?;
+                Some((e.name.clone(), outline.into_iter().map(|p| p + shift).collect()))
+            })
+            .collect()
+    }
+
+    pub fn room_name(&self) -> &str {
+        self.rooms.get(self.active_room).map_or("Room", |e| e.name.as_str())
+    }
+
+    /// Edit room `k` instead of the current one.
+    pub fn switch_room(&mut self, k: usize) {
+        if k == self.active_room || k >= self.rooms.len() {
+            return;
+        }
+        self.swap_room(k);
+        self.room_changed();
+    }
+
+    /// Clear what belongs to the room that was on screen.
+    fn room_changed(&mut self) {
+        self.active_group = (!self.groups.is_empty()).then_some(0);
+        self.open_group = None;
+        self.open_furniture = None;
+        self.open_area = None;
+        self.open_opening = None;
+        self.dragging = None;
+        self.area_draft = None;
+        self.selection.clear();
+        self.select_box = None;
+        self.trace.clear();
+        self.plan_zoom = 1.0;
+        self.plan_centre = None;
+        if self.plan_tool == PlanTool::Trace && self.room.underlay.is_none() {
+            self.plan_tool = PlanTool::Select;
+        }
+    }
+
+    /// A name not used by any room yet: "Room 2", "Room 3", …
+    fn new_room_name(&self, base: &str) -> String {
+        (1..).map(|n| if n == 1 && base != "Room" { base.to_string() } else { format!("{base} {n}") })
+            .find(|name| self.rooms.iter().all(|e| &e.name != name))
+            .unwrap()
+    }
+
+    /// Add a room with the current room's height, surfaces, requirements and floor plan,
+    /// and one array of the current luminaire type, then edit it. With a floor plan, the
+    /// Room-from-plan tool starts so the room can be picked from the drawing.
+    pub fn add_room(&mut self) {
+        let r = &self.room;
+        let room = Room {
+            height: r.height,
+            workplane: r.workplane,
+            margin: r.margin,
+            auto_spacing: r.auto_spacing,
+            spacing: r.spacing,
+            maintenance_factor: r.maintenance_factor,
+            ceiling_reflectance: r.ceiling_reflectance,
+            wall_reflectance: r.wall_reflectance,
+            floor_reflectance: r.floor_reflectance,
+            interreflections: r.interreflections,
+            task: r.task.clone(),
+            custom_requirement: r.custom_requirement,
+            ra: r.ra,
+            standing: r.standing,
+            daylight: r.daylight,
+            sun: r.sun.clone(),
+            underlay: r.underlay.clone(),
+            ..Room::default()
+        };
+        let luminaire = self.active_group.and_then(|g| self.groups.get(g)).and_then(|g| g.luminaire).or(self.selected);
+        let groups = match luminaire {
+            Some(l) => vec![LuminaireGroup::array("Array 1", Some(l), room.height)],
+            None => Vec::new(),
+        };
+        let name = self.new_room_name("Room");
+        self.rooms.push(RoomEntry { name: name.clone(), room, groups });
+        self.switch_room(self.rooms.len() - 1);
+        if self.room.underlay.is_some() {
+            self.tab = Tab::Plan;
+            self.plan_tool = PlanTool::Trace;
+            self.log.push((true, format!("Added {name}: click inside its outline on the floor plan, or click its corners")));
+        } else {
+            self.log.push((true, format!("Added {name}")));
+        }
+    }
+
+    pub fn duplicate_room(&mut self) {
+        let name = self.new_room_name(&format!("{} copy", self.room_name()));
+        self.rooms.push(RoomEntry { name: name.clone(), room: self.room.clone(), groups: self.groups.clone() });
+        self.switch_room(self.rooms.len() - 1);
+        self.log.push((true, format!("Added {name}, a copy of the room")));
+    }
+
+    /// Remove the room being edited (not the last one) and edit its neighbour.
+    pub fn delete_room(&mut self) {
+        if self.rooms.len() < 2 {
+            return;
+        }
+        let a = self.active_room;
+        let name = self.rooms.remove(a).name;
+        let k = a.min(self.rooms.len() - 1);
+        self.room = self.rooms[k].room.clone();
+        self.groups = self.rooms[k].groups.clone();
+        self.active_room = k;
+        self.room_changed();
+        self.log.push((true, format!("Removed {name}")));
     }
 
     /// Put back a state from the undo history.
     fn restore(&mut self, s: Snapshot) {
+        let other_room = s.active != self.active_room;
         self.room = s.room;
         self.groups = s.groups;
         self.library = s.library;
+        self.rooms = s.rooms;
+        self.active_room = s.active.min(self.rooms.len().saturating_sub(1));
+        if other_room {
+            self.trace.clear();
+            self.plan_zoom = 1.0;
+            self.plan_centre = None;
+        }
         let clamp = |v: Option<usize>, n: usize| v.filter(|&i| i < n);
         self.selected = clamp(self.selected, self.library.len()).or((!self.library.is_empty()).then_some(0));
         self.active_group = clamp(self.active_group, self.groups.len()).or((!self.groups.is_empty()).then_some(0));
@@ -369,19 +562,24 @@ impl RGLightApp {
     }
 
     pub fn undo(&mut self) {
-        if let Some(s) = self.history.undo(self.snapshot()) {
+        if let Some(s) = self.history.undo(&live!(self)) {
             self.restore(s);
         }
     }
 
     pub fn redo(&mut self) {
-        if let Some(s) = self.history.redo(self.snapshot()) {
+        if let Some(s) = self.history.redo(&live!(self)) {
             self.restore(s);
         }
     }
 
+    /// Record the state on screen in the undo history (see `History::track`).
+    pub fn track_history(&mut self, busy: bool) {
+        self.history.track(&live!(self), busy);
+    }
+
     pub fn is_modified(&self) -> bool {
-        self.history.is_modified(&self.room, &self.groups, &self.library)
+        self.history.is_modified(&self.live())
     }
 
     fn open_project(&mut self, path: &Path) {
@@ -404,13 +602,19 @@ impl RGLightApp {
                 Err(e) => self.log.push((false, e)),
             }
         }
-        self.room = project.room;
-        self.groups = project.groups;
-        for g in &mut self.groups {
+        let mut project = project;
+        self.rooms = project.take_rooms();
+        for g in self.rooms.iter_mut().flat_map(|e| e.groups.iter_mut()) {
             if g.luminaire.is_some_and(|i| i >= self.library.len()) {
                 g.luminaire = None;
             }
         }
+        if self.rooms.is_empty() {
+            self.rooms.push(RoomEntry::default());
+        }
+        self.active_room = project.active.min(self.rooms.len() - 1);
+        self.room = self.rooms[self.active_room].room.clone();
+        self.groups = self.rooms[self.active_room].groups.clone();
         self.active_group = (!self.groups.is_empty()).then_some(0);
         self.selected = self.groups.iter().find_map(|g| g.luminaire).or((!self.library.is_empty()).then_some(0));
         self.project_path = Some(path.to_path_buf());
@@ -437,14 +641,9 @@ impl RGLightApp {
                 p
             }
         };
-        let luminaires = self
-            .library
-            .iter()
-            .map(|e| EmbeddedPhotometry::new(file_name(&e.path), e.photometry.format, e.text.clone()))
-            .collect();
-        match ProjectFile::new(self.room.clone(), self.groups.clone(), luminaires).save(&path) {
+        match self.write_project(&path) {
             Ok(()) => {
-                self.history.mark_saved(self.snapshot());
+                self.history.mark_saved(&live!(self));
                 self.log.push((true, format!("Saved {}", file_name(&path))));
                 self.project_path = Some(path);
                 self.unsaved_error = None;
@@ -457,6 +656,16 @@ impl RGLightApp {
                 false
             }
         }
+    }
+
+    /// Write the whole project, every room included, to `path`.
+    pub fn write_project(&self, path: &Path) -> Result<(), String> {
+        let luminaires = self
+            .library
+            .iter()
+            .map(|e| EmbeddedPhotometry::new(file_name(&e.path), e.photometry.format, e.text.clone()))
+            .collect();
+        ProjectFile::new(self.rooms_synced(), self.active_room, luminaires).save(path)
     }
 
     /// Do something that replaces or closes the project, first asking about
@@ -615,12 +824,46 @@ impl RGLightApp {
         if path.extension().is_none() {
             path.set_extension("pdf");
         }
-        let result = crate::report::build(self, &name, &crate::report::today())
+        let result = self.report_pdf(&name, &crate::report::today())
             .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()));
         match result {
             Ok(()) => self.log.push((true, format!("Saved report {}", file_name(&path)))),
             Err(e) => self.log.push((false, format!("Could not save the report: {e}"))),
         }
+    }
+
+    /// The PDF report of every room. With several rooms, each one is calculated in turn
+    /// and the room being edited is put back afterwards, view and selection included.
+    pub fn report_pdf(&mut self, name: &str, date: &str) -> Result<Vec<u8>, String> {
+        if self.rooms.len() < 2 {
+            return crate::report::build(self, name, date);
+        }
+        let keep = self.active_room;
+        let view = (self.plan_zoom, self.plan_centre, self.active_group, self.selection.clone());
+        let mut b = crate::report::Builder::new(name);
+        for k in 0..self.rooms.len() {
+            self.swap_room(k);
+            self.recalculate_now();
+            let room_name = self.rooms[k].name.clone();
+            b.add_room(self, Some(&room_name));
+        }
+        self.swap_room(keep);
+        self.recalculate_now();
+        (self.plan_zoom, self.plan_centre, self.active_group, self.selection) = view;
+        crate::report::to_pdf_bytes(&b.finish(self, name, date), name)
+    }
+
+    /// Put room `k` on screen without resetting the view (for the report).
+    pub(crate) fn swap_room(&mut self, k: usize) {
+        if k == self.active_room || k >= self.rooms.len() {
+            return;
+        }
+        let a = self.active_room;
+        self.rooms[a].room = std::mem::take(&mut self.room);
+        self.rooms[a].groups = std::mem::take(&mut self.groups);
+        self.room = self.rooms[k].room.clone();
+        self.groups = self.rooms[k].groups.clone();
+        self.active_room = k;
     }
 
     fn recalculate_if_needed(&mut self) {
@@ -1050,18 +1293,7 @@ impl RGLightApp {
                 }
             });
         if let Some(i) = remove {
-            self.library.remove(i);
-            let fix = |sel: &mut Option<usize>| {
-                *sel = match *sel {
-                    Some(s) if s == i => None,
-                    Some(s) if s > i => Some(s - 1),
-                    other => other,
-                }
-            };
-            fix(&mut self.selected);
-            for g in &mut self.groups {
-                fix(&mut g.luminaire);
-            }
+            self.remove_library_entry(i);
         }
 
         ui.separator();
@@ -1130,7 +1362,47 @@ impl RGLightApp {
         });
     }
 
+    /// The project's rooms: pick the one to edit, rename, add, copy or remove rooms.
+    fn rooms_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.strong("Rooms");
+            let mut pick = None;
+            egui::ComboBox::from_id_salt("room_pick")
+                .width(150.0)
+                .selected_text(self.room_name().to_string())
+                .show_ui(ui, |ui| {
+                    for (k, e) in self.rooms.iter().enumerate() {
+                        let label = format!("{}  ({}/{})", e.name, k + 1, self.rooms.len());
+                        if ui.selectable_label(k == self.active_room, label).clicked() {
+                            pick = Some(k);
+                        }
+                    }
+                });
+            if let Some(k) = pick {
+                self.switch_room(k);
+            }
+            if ui.button("Add").on_hover_text("A new room with this room's height, surfaces, requirements and floor plan").clicked() {
+                self.add_room();
+            }
+            if ui.button("Copy").on_hover_text("A copy of this room, luminaires included").clicked() {
+                self.duplicate_room();
+            }
+            if ui.add_enabled(self.rooms.len() > 1, egui::Button::new("Remove")).on_hover_text("Remove this room (Ctrl+Z brings it back)").clicked() {
+                self.delete_room();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            let a = self.active_room;
+            if let Some(e) = self.rooms.get_mut(a) {
+                ui.add(egui::TextEdit::singleline(&mut e.name).desired_width(200.0));
+            }
+        });
+        ui.separator();
+    }
+
     fn project_panel(&mut self, ui: &mut egui::Ui) {
+        self.rooms_bar(ui);
         ui.heading("Room");
         crate::room::shape_inputs(ui, &mut self.room);
         if let Some(e) = &self.outline_error {
@@ -1421,7 +1693,7 @@ impl eframe::App for RGLightApp {
             || ctx.text_edit_focused()
             || self.dragging.is_some()
             || self.area_draft.is_some();
-        self.history.track(&self.room, &self.groups, &self.library, busy);
+        self.track_history(busy);
     }
 }
 

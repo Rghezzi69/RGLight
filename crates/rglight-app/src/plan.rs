@@ -164,6 +164,7 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
     if let Some(u) = app.room.underlay.as_ref().filter(|u| u.show) {
         let colour = ui.visuals().text_color().gamma_multiply(0.45);
         u.draw(&painter, &to_screen, crate::underlay::visible_world(full, &to_world), colour);
+        draw_other_rooms(&painter, app, &to_screen, ui.visuals().text_color().gamma_multiply(0.7));
     }
 
     // Symbols are drawn at least 6 px thick.
@@ -816,6 +817,7 @@ fn trace_view(
     let accent = Color32::from_rgb(235, 120, 20);
     let Some(u) = app.room.underlay.clone() else { return };
     u.draw(painter, to_screen, crate::underlay::visible_world(full, to_world), ui.visuals().text_color().gamma_multiply(0.85));
+    draw_other_rooms(painter, app, to_screen, Color32::from_rgb(40, 140, 220));
     let room: Vec<Pos2> = app.outline.iter().map(|p| to_screen(p.x, p.y)).collect();
     painter.add(Shape::closed_line(room, Stroke::new(1.5, ui.visuals().strong_text_color().gamma_multiply(0.35))));
 
@@ -1070,6 +1072,21 @@ fn start_individual_group(app: &mut RGLightApp) -> usize {
     app.open_group = Some(g);
     g
 }
+/// The project's other rooms on the same floor plan: dashed outlines with their names.
+fn draw_other_rooms(painter: &Painter, app: &RGLightApp, to_screen: &dyn Fn(f64, f64) -> Pos2, colour: Color32) {
+    for (name, outline) in app.other_rooms_on_plan() {
+        let mut ring: Vec<Pos2> = outline.iter().map(|p| to_screen(p.x, p.y)).collect();
+        ring.push(ring[0]);
+        painter.add(Shape::dashed_line(&ring, Stroke::new(1.5, colour), 7.0, 4.0));
+        let c = outline.iter().copied().sum::<DVec2>() / outline.len() as f64;
+        let c = to_screen(c.x, c.y);
+        let galley = painter.layout_no_wrap(name, FontId::proportional(12.0), Color32::WHITE);
+        let rect = Rect::from_center_size(c, galley.size() + egui::vec2(8.0, 4.0));
+        painter.rect_filled(rect, 3.0, Color32::from_black_alpha(140));
+        painter.galley(rect.min + egui::vec2(4.0, 2.0), galley, Color32::WHITE);
+    }
+}
+
 fn distance_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let ab = b - a;
     let t = if ab.length_sq() > 0.0 { ((p - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0) } else { 0.0 };

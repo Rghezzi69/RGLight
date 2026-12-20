@@ -1,5 +1,8 @@
-//! Undo and redo for everything saved in a project: the room, furniture,
-//! task areas, luminaire groups and the luminaire library.
+//! Undo and redo for everything saved in a project: the rooms, their furniture,
+//! task areas and luminaire groups, and the luminaire library.
+//!
+//! Switching to another room is not a step: a snapshot holds every room with the
+//! one on screen filled in, and two states match when those lists match.
 //!
 //! The history keeps whole snapshots rather than a list of edit commands, so
 //! every way of changing the project (panel fields, dragging on the plan,
@@ -11,30 +14,61 @@
 //! mouse button is released, and typing in a field counts once, when the
 //! field loses focus.
 
-use crate::app::{LibraryEntry, Room};
+use crate::app::{LibraryEntry, Room, RoomEntry};
 use crate::groups::LuminaireGroup;
 use std::sync::Arc;
 
 /// Steps kept; the oldest are dropped first.
 const LIMIT: usize = 200;
 
+/// The project as it is on screen: the room being edited (`room`, `groups`) is the
+/// live copy of `rooms[active]`, whose own room and groups are out of date.
+#[derive(Clone, Copy)]
+pub struct Live<'a> {
+    pub room: &'a Room,
+    pub groups: &'a [LuminaireGroup],
+    pub library: &'a [Arc<LibraryEntry>],
+    pub rooms: &'a [RoomEntry],
+    pub active: usize,
+}
+
+impl Live<'_> {
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            room: self.room.clone(),
+            groups: self.groups.to_vec(),
+            library: self.library.to_vec(),
+            rooms: self.rooms.to_vec(),
+            active: self.active,
+        }
+    }
+
+    /// Room and groups of room `k`, taking the live copy for the active room.
+    fn room_at(&self, k: usize) -> (&Room, &[LuminaireGroup]) {
+        if k == self.active { (self.room, self.groups) } else { (&self.rooms[k].room, &self.rooms[k].groups) }
+    }
+}
+
 #[derive(Clone)]
 pub struct Snapshot {
     pub room: Room,
     pub groups: Vec<LuminaireGroup>,
     pub library: Vec<Arc<LibraryEntry>>,
+    pub rooms: Vec<RoomEntry>,
+    pub active: usize,
 }
 
 impl Snapshot {
-    pub fn of(room: &Room, groups: &[LuminaireGroup], library: &[Arc<LibraryEntry>]) -> Self {
-        Self { room: room.clone(), groups: groups.to_vec(), library: library.to_vec() }
+    pub fn live(&self) -> Live<'_> {
+        Live { room: &self.room, groups: &self.groups, library: &self.library, rooms: &self.rooms, active: self.active }
     }
 
-    fn matches(&self, room: &Room, groups: &[LuminaireGroup], library: &[Arc<LibraryEntry>]) -> bool {
-        self.library.len() == library.len()
-            && self.library.iter().zip(library).all(|(a, b)| Arc::ptr_eq(a, b))
-            && self.groups == groups
-            && self.room == *room
+    fn matches(&self, l: &Live) -> bool {
+        let s = self.live();
+        s.library.len() == l.library.len()
+            && s.library.iter().zip(l.library).all(|(a, b)| Arc::ptr_eq(a, b))
+            && s.rooms.len() == l.rooms.len()
+            && (0..s.rooms.len()).all(|k| s.rooms[k].name == l.rooms[k].name && s.room_at(k) == l.room_at(k))
     }
 }
 
@@ -69,15 +103,15 @@ impl History {
     /// Record the live state as a new step if it differs from the settled one.
     /// Call once per frame, with `busy` true while an edit is still going on
     /// (mouse button held or a text field focused).
-    pub fn track(&mut self, room: &Room, groups: &[LuminaireGroup], library: &[Arc<LibraryEntry>], busy: bool) {
+    pub fn track(&mut self, live: &Live, busy: bool) {
         match &self.current {
             None => {
                 let id = self.fresh_id();
-                self.current = Some((Snapshot::of(room, groups, library), id));
+                self.current = Some((live.snapshot(), id));
             }
-            Some((s, _)) if s.matches(room, groups, library) => {}
+            Some((s, _)) if s.matches(live) => {}
             Some(_) if busy => {}
-            Some(_) => self.commit(Snapshot::of(room, groups, library)),
+            Some(_) => self.commit(live.snapshot()),
         }
     }
 
@@ -94,7 +128,7 @@ impl History {
 
     /// Go back one step. `live` is the state on screen, which may hold an
     /// edit not yet settled; that edit is what gets undone.
-    pub fn undo(&mut self, live: Snapshot) -> Option<Snapshot> {
+    pub fn undo(&mut self, live: &Live) -> Option<Snapshot> {
         self.settle(live);
         let step = self.undo.pop()?;
         let (now, now_id) = self.current.replace((step.snapshot.clone(), step.id))?;
@@ -102,10 +136,10 @@ impl History {
         Some(step.snapshot)
     }
 
-    pub fn redo(&mut self, live: Snapshot) -> Option<Snapshot> {
-        if self.current.as_ref().is_some_and(|(s, _)| !s.matches(&live.room, &live.groups, &live.library)) {
+    pub fn redo(&mut self, live: &Live) -> Option<Snapshot> {
+        if self.current.as_ref().is_some_and(|(s, _)| !s.matches(live)) {
             // A fresh edit replaces whatever could have been redone.
-            self.commit(live);
+            self.commit(live.snapshot());
             return None;
         }
         let step = self.redo.pop()?;
@@ -114,9 +148,9 @@ impl History {
         Some(step.snapshot)
     }
 
-    fn settle(&mut self, live: Snapshot) {
-        if self.current.as_ref().is_some_and(|(s, _)| !s.matches(&live.room, &live.groups, &live.library)) {
-            self.commit(live);
+    fn settle(&mut self, live: &Live) {
+        if self.current.as_ref().is_some_and(|(s, _)| !s.matches(live)) {
+            self.commit(live.snapshot());
         }
     }
 
@@ -137,15 +171,15 @@ impl History {
     }
 
     /// The state on screen has just been written to disk.
-    pub fn mark_saved(&mut self, live: Snapshot) {
+    pub fn mark_saved(&mut self, live: &Live) {
         self.settle(live);
         self.saved_id = self.current.as_ref().map(|(_, id)| *id);
     }
 
     /// True when the state on screen differs from the last one saved or opened.
-    pub fn is_modified(&self, room: &Room, groups: &[LuminaireGroup], library: &[Arc<LibraryEntry>]) -> bool {
+    pub fn is_modified(&self, live: &Live) -> bool {
         match &self.current {
-            Some((s, id)) => Some(*id) != self.saved_id || !s.matches(room, groups, library),
+            Some((s, id)) => Some(*id) != self.saved_id || !s.matches(live),
             None => false,
         }
     }
@@ -164,6 +198,12 @@ fn describe(a: &Snapshot, b: &Snapshot) -> String {
             std::cmp::Ordering::Less => Some(format!("remove {what}")),
             std::cmp::Ordering::Equal => None,
         }
+    }
+    if a.rooms.len() != b.rooms.len() {
+        return if b.rooms.len() > a.rooms.len() { "add room".into() } else { "remove room".into() };
+    }
+    if a.rooms.iter().zip(&b.rooms).any(|(x, y)| x.name != y.name) {
+        return "rename room".into();
     }
     let lib_same = a.library.len() == b.library.len() && a.library.iter().zip(&b.library).all(|(x, y)| Arc::ptr_eq(x, y));
     if !lib_same {
@@ -215,31 +255,33 @@ fn describe(a: &Snapshot, b: &Snapshot) -> String {
 mod tests {
     use super::*;
 
-    fn snap(room: &Room) -> Snapshot {
-        Snapshot::of(room, &[], &[])
+    static ONE: std::sync::LazyLock<Vec<RoomEntry>> = std::sync::LazyLock::new(|| vec![RoomEntry::default()]);
+
+    fn live<'a>(room: &'a Room, groups: &'a [LuminaireGroup]) -> Live<'a> {
+        Live { room, groups, library: &[], rooms: &ONE, active: 0 }
     }
 
     #[test]
     fn edits_undo_and_redo_in_order() {
         let mut h = History::default();
         let mut room = Room::default();
-        h.track(&room, &[], &[], false);
+        h.track(&live(&room, &[]), false);
         assert!(!h.can_undo());
         room.length = 10.0;
-        h.track(&room, &[], &[], false);
+        h.track(&live(&room, &[]), false);
         room.width = 7.0;
-        h.track(&room, &[], &[], false);
+        h.track(&live(&room, &[]), false);
         assert_eq!(h.undo_label(), Some("edit room"));
 
-        let back = h.undo(snap(&room)).unwrap();
+        let back = h.undo(&live(&room, &[])).unwrap();
         assert_eq!((back.room.length, back.room.width), (10.0, Room::default().width));
-        let back = h.undo(snap(&back.room)).unwrap();
+        let back = h.undo(&live(&back.room, &[])).unwrap();
         assert_eq!(back.room.length, Room::default().length);
-        assert!(h.undo(snap(&back.room)).is_none());
+        assert!(h.undo(&live(&back.room, &[])).is_none());
 
-        let fwd = h.redo(snap(&back.room)).unwrap();
+        let fwd = h.redo(&live(&back.room, &[])).unwrap();
         assert_eq!(fwd.room.length, 10.0);
-        let fwd = h.redo(snap(&fwd.room)).unwrap();
+        let fwd = h.redo(&live(&fwd.room, &[])).unwrap();
         assert_eq!(fwd.room.width, 7.0);
         assert!(!h.can_redo());
     }
@@ -248,13 +290,13 @@ mod tests {
     fn an_edit_in_progress_is_one_step() {
         let mut h = History::default();
         let mut room = Room::default();
-        h.track(&room, &[], &[], false);
+        h.track(&live(&room, &[]), false);
         for i in 1..=20 {
             room.length = 8.0 + i as f64 * 0.1;
-            h.track(&room, &[], &[], true); // dragging
+            h.track(&live(&room, &[]), true); // dragging
         }
-        h.track(&room, &[], &[], false); // released
-        let back = h.undo(snap(&room)).unwrap();
+        h.track(&live(&room, &[]), false); // released
+        let back = h.undo(&live(&room, &[])).unwrap();
         assert_eq!(back.room.length, 8.0);
         assert!(!h.can_undo());
     }
@@ -263,12 +305,12 @@ mod tests {
     fn undo_while_busy_undoes_the_unsettled_edit() {
         let mut h = History::default();
         let mut room = Room::default();
-        h.track(&room, &[], &[], false);
+        h.track(&live(&room, &[]), false);
         room.height = 4.0;
-        h.track(&room, &[], &[], true);
-        let back = h.undo(snap(&room)).unwrap();
+        h.track(&live(&room, &[]), true);
+        let back = h.undo(&live(&room, &[])).unwrap();
         assert_eq!(back.room.height, Room::default().height);
-        let fwd = h.redo(snap(&back.room)).unwrap();
+        let fwd = h.redo(&live(&back.room, &[])).unwrap();
         assert_eq!(fwd.room.height, 4.0);
     }
 
@@ -276,13 +318,13 @@ mod tests {
     fn a_new_edit_clears_redo() {
         let mut h = History::default();
         let mut room = Room::default();
-        h.track(&room, &[], &[], false);
+        h.track(&live(&room, &[]), false);
         room.length = 9.0;
-        h.track(&room, &[], &[], false);
-        room = h.undo(snap(&room)).unwrap().room;
+        h.track(&live(&room, &[]), false);
+        room = h.undo(&live(&room, &[])).unwrap().room;
         assert!(h.can_redo());
         room.width = 5.0;
-        h.track(&room, &[], &[], false);
+        h.track(&live(&room, &[]), false);
         assert!(!h.can_redo());
     }
 
@@ -290,31 +332,31 @@ mod tests {
     fn modified_follows_save_and_undo() {
         let mut h = History::default();
         let mut room = Room::default();
-        h.reset(snap(&room), true);
-        assert!(!h.is_modified(&room, &[], &[]));
+        h.reset(live(&room, &[]).snapshot(), true);
+        assert!(!h.is_modified(&live(&room, &[])));
         room.length = 9.0;
-        assert!(h.is_modified(&room, &[], &[]));
-        h.mark_saved(snap(&room));
-        assert!(!h.is_modified(&room, &[], &[]));
-        room = h.undo(snap(&room)).unwrap().room;
-        assert!(h.is_modified(&room, &[], &[]));
-        room = h.redo(snap(&room)).unwrap().room;
-        assert!(!h.is_modified(&room, &[], &[]));
+        assert!(h.is_modified(&live(&room, &[])));
+        h.mark_saved(&live(&room, &[]));
+        assert!(!h.is_modified(&live(&room, &[])));
+        room = h.undo(&live(&room, &[])).unwrap().room;
+        assert!(h.is_modified(&live(&room, &[])));
+        room = h.redo(&live(&room, &[])).unwrap().room;
+        assert!(!h.is_modified(&live(&room, &[])));
     }
 
     #[test]
     fn labels_name_the_change() {
         let mut h = History::default();
         let mut room = Room::default();
-        h.track(&room, &[], &[], false);
+        h.track(&live(&room, &[]), false);
         room.furniture.push(crate::room::FurnitureItem::default());
-        h.track(&room, &[], &[], false);
+        h.track(&live(&room, &[]), false);
         assert_eq!(h.undo_label(), Some("add furniture"));
         room.furniture[0].x += 1.0;
-        h.track(&room, &[], &[], false);
+        h.track(&live(&room, &[]), false);
         assert_eq!(h.undo_label(), Some("move furniture"));
         let groups = vec![LuminaireGroup::default()];
-        h.track(&room, &groups, &[], false);
+        h.track(&live(&room, &groups), false);
         assert_eq!(h.undo_label(), Some("add luminaire group"));
     }
 }

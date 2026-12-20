@@ -11,6 +11,10 @@ Notable changes to RGLight, newest first. Dates are when the version was release
   through windows and rooflights in lux on the plan, in 3D and in the PDF report.
 - Floor plans: "Find windows" adds the windows drawn along the room's walls, and the
   drawing is shown on the floor in 3D and on the plan pages of the PDF report.
+- Several rooms per project: add, copy, rename and remove rooms, each with its own
+  luminaires, windows and settings. Rooms taken from the same floor plan are shown around
+  the one being edited, and the PDF report covers every room. Project format version 7;
+  older one-room projects still open.
 
 ## [0.1.0] - 2026-12-20
 
