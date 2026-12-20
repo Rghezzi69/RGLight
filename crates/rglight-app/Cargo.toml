@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 calc = { path = "../calc" }
+cad = { path = "../cad" }
 photometry = { path = "../photometry" }
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11"] }
 glam = "0.30"

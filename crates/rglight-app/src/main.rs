@@ -14,6 +14,7 @@ mod report;
 mod room;
 mod selection;
 mod snap;
+mod underlay;
 mod standards;
 mod view3d;
 

@@ -2,6 +2,12 @@
 
 Notable changes to RGLight, newest first. Dates are when the version was released.
 
+## [Unreleased]
+
+- CAD floor plans: import a DXF drawing, show it behind the plan with its layers, and take
+  the room from it by clicking inside an outline or clicking its corners.
+- The plan view zooms with the mouse wheel and pans with the middle button.
+
 ## [0.1.0] - 2026-12-20
 
 The first release.

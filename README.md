@@ -21,6 +21,7 @@ Free, open-source lighting design software for **Windows 11, macOS and Linux**, 
 | Projects | ✅ `.rglight` files (open JSON; older `.lightplan` files still open) that embed the original photometric files, so a project can be shared on its own; `*` in the title bar marks unsaved changes, and closing, New or Open asks whether to save them first |
 | Undo / redo | ✅ Edit menu, Ctrl+Z / Ctrl+Y (Ctrl+Shift+Z, ⌘Z / ⇧⌘Z on macOS), Ctrl+S to save; covers every project change (fields, dragging, placing, deleting, importing); a drag or a typed value is one step; 200 steps |
 | UI | ✅ plan view with false-colour grid, values, hover readout, legend; 3D view (orbit, pan, zoom) with false-colour or photo-like brightness shading and automatic wall cut-away, hover read-out of illuminance and luminance, PNG export |
+| CAD floor plans | ✅ File → Import DXF floor plan… (or drop a `.dxf`): lines, polylines with arcs, arcs, circles, ellipses, splines and blocks (nested and arrayed), with layers (switched-off layers start hidden) and units from the file. The plan is shown behind the room; click inside a closed outline to make it the room, or click the room's corners, snapping to the drawing's corners and lines (Shift for right angles). The plan view zooms with the wheel and pans with the middle button. DWG is not read: save as DXF |
 | Windows and daylight | ✅ windows in any wall and rooflights in the ceiling, glazed (transmittance, frame and dirt allowances, less light at oblique angles) or open; drawn and dragged on the plan (windows slide along the walls and round corners), shown in 3D. Daylight factor under the CIE standard overcast or uniform sky with light from the ground outside and reflected inside the room; plan and 3D can show daylight instead of electric light; EN 17037 daylight provision check (minimum, medium, high) for the site's median external illuminance |
 | Reports | ✅ File → Export PDF report…: cover with key results and the EN 12464-1 verdict, room data and luminaire schedule, vector plan with false colour, task areas and luminaires, result tables, the full EN 12464-1 check, a data sheet with polar curve for each luminaire type, and calculation notes. Fonts embedded; all drawings are vector |
 
@@ -54,6 +55,7 @@ Linux needs the usual desktop development packages, e.g. on Debian/Ubuntu:
 ```
 crates/photometry     IES + EULUMDAT parsers, candela interpolation (no GUI deps)
 crates/calc           lighting calculations (glam + rayon)
+crates/cad            DXF floor-plan reader (no dependencies)
 crates/rglight-app   desktop app (egui/eframe on wgpu: DirectX 12 / Metal / Vulkan)
 ```
 

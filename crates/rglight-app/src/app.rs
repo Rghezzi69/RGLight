@@ -57,6 +57,8 @@ pub struct Room {
     /// Windows and rooflights.
     pub openings: Vec<crate::openings::OpeningItem>,
     pub daylight: crate::openings::DaylightInputs,
+    /// CAD floor plan shown behind the plan view.
+    pub underlay: Option<crate::underlay::Underlay>,
 }
 
 impl Default for Room {
@@ -87,6 +89,7 @@ impl Default for Room {
             areas: Vec::new(),
             openings: Vec::new(),
             daylight: crate::openings::DaylightInputs::default(),
+            underlay: None,
         }
     }
 }
@@ -114,6 +117,8 @@ pub enum PlanTool {
     Area,
     /// Click a wall to add a window, or the ceiling area to add a rooflight.
     Openings,
+    /// Take the room outline from the floor plan: click inside an outline, or click corners.
+    Trace,
 }
 
 /// Averages over the room surfaces, maintained (lux).
@@ -188,9 +193,16 @@ pub struct RGLightApp {
     pub drag_start: Vec<(crate::selection::Pick, crate::groups::Point)>,
     /// Corners of the selection box being dragged on the plan.
     pub select_box: Option<(DVec2, DVec2)>,
+    /// Room corners clicked so far with the Room-from-plan tool.
+    pub trace: Vec<DVec2>,
+    /// Plan view zoom (1 = fit) and the world point at the view's centre (None = fit).
+    pub plan_zoom: f64,
+    pub plan_centre: Option<DVec2>,
+    /// The plan view was framed on the whole floor plan (Room-from-plan tool) last frame.
+    pub plan_framed_underlay: bool,
     project_path: Option<PathBuf>,
     title: String,
-    log: Vec<(bool, String)>,
+    pub(crate) log: Vec<(bool, String)>,
     /// Inputs of the last calculation, and whether it was a quick draft (while dragging).
     last_inputs: Option<(Room, Vec<LuminaireGroup>, bool)>,
     show_about: bool,
@@ -232,6 +244,10 @@ impl RGLightApp {
             selection: Vec::new(),
             drag_start: Vec::new(),
             select_box: None,
+            trace: Vec::new(),
+            plan_zoom: 1.0,
+            plan_centre: None,
+            plan_framed_underlay: false,
             plan_tool: PlanTool::Select,
             luminaires: Vec::new(),
             result: None,
@@ -286,6 +302,9 @@ impl RGLightApp {
         self.area_draft = None;
         self.selection.clear();
         self.select_box = None;
+        self.trace.clear();
+        self.plan_zoom = 1.0;
+        self.plan_centre = None;
         self.open_group = None;
         self.open_furniture = None;
         self.open_area = None;
@@ -503,6 +522,10 @@ impl RGLightApp {
             }
             if is_project(&path) {
                 self.request(Leave::Open(path));
+                continue;
+            }
+            if is_dxf(&path) {
+                self.import_dxf(&path);
                 continue;
             }
             match read_photometry(&path) {
@@ -786,6 +809,10 @@ impl RGLightApp {
                     ui.close();
                     self.pick_files();
                 }
+                if ui.button("Import DXF floor plan…").clicked() {
+                    ui.close();
+                    self.pick_dxf();
+                }
                 if ui
                     .add_enabled(self.result.is_some() || self.daylight.is_some(), egui::Button::new("Export PDF report…"))
                     .on_disabled_hover_text("Import a luminaire and place it, or add a window, first")
@@ -850,6 +877,39 @@ impl RGLightApp {
         if save {
             self.save_project(false);
         }
+    }
+
+    fn pick_dxf(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Import a floor plan")
+            .add_filter("CAD drawings (DXF)", &["dxf", "DXF"])
+            .pick_file()
+        {
+            self.import_dxf(&path);
+        }
+    }
+
+    /// Shows a DXF floor plan behind the plan and switches to taking the room from it.
+    fn import_dxf(&mut self, path: &Path) {
+        let name = file_name(path);
+        let drawing = match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| cad::read_dxf(&b)) {
+            Ok(d) => d,
+            Err(e) => {
+                self.log.push((false, format!("{name}: {e}")));
+                return;
+            }
+        };
+        let (underlay, notes) = crate::underlay::Underlay::from_drawing(name.clone(), &drawing);
+        self.log.push((true, format!("Imported floor plan {name}: {} layers, {} points", underlay.data.0.layers.len(), underlay.point_count())));
+        for n in notes {
+            self.log.push((false, format!("{name}: {n}")));
+        }
+        self.room.underlay = Some(underlay);
+        self.tab = Tab::Plan;
+        self.plan_tool = PlanTool::Trace;
+        self.trace.clear();
+        self.plan_centre = None;
+        self.plan_zoom = 1.0;
     }
 
     fn pick_files(&mut self) {
@@ -993,6 +1053,21 @@ impl RGLightApp {
             }
             num(ui, "Maintenance factor", &mut r.maintenance_factor, 0.1..=1.0);
         });
+
+        ui.separator();
+        ui.heading("Floor plan (DXF)");
+        match crate::underlay::panel(ui, &mut self.room) {
+            crate::underlay::PanelAction::Import => self.pick_dxf(),
+            crate::underlay::PanelAction::TakeRoom => {
+                self.tab = Tab::Plan;
+                self.plan_tool = PlanTool::Trace;
+                self.trace.clear();
+            }
+            crate::underlay::PanelAction::None => {}
+        }
+        if self.room.underlay.is_none() && self.plan_tool == PlanTool::Trace {
+            self.plan_tool = PlanTool::Select;
+        }
 
         ui.separator();
         ui.heading("Surfaces");
@@ -1269,6 +1344,10 @@ pub fn bounds(outline: &[DVec2]) -> (DVec2, DVec2) {
 
 fn is_project(p: &Path) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(EXTENSION) || e.eq_ignore_ascii_case(OLD_EXTENSION))
+}
+
+fn is_dxf(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("dxf"))
 }
 
 fn is_photometric(p: &Path) -> bool {

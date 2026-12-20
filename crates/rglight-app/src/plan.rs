@@ -7,7 +7,7 @@ use crate::groups::{Arrangement, LuminaireGroup};
 use crate::openings::{OpeningItem, OpeningKind};
 use crate::snap::{self, Guide};
 use calc::geometry;
-use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Key, Painter, PointerButton, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use glam::{DVec2, DVec3};
 
 pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
@@ -16,6 +16,13 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
         ui.selectable_value(&mut app.plan_tool, PlanTool::Place, "Place luminaires");
         ui.selectable_value(&mut app.plan_tool, PlanTool::Area, "Draw task area");
         ui.selectable_value(&mut app.plan_tool, PlanTool::Openings, "Add windows");
+        if app.room.underlay.is_some() {
+            ui.selectable_value(&mut app.plan_tool, PlanTool::Trace, "Room from plan");
+        }
+        if (app.plan_zoom != 1.0 || app.plan_centre.is_some()) && ui.button("Fit view").clicked() {
+            app.plan_zoom = 1.0;
+            app.plan_centre = None;
+        }
         let hint = match app.plan_tool {
             PlanTool::Place => match individual_target(app) {
                 Some(g) => format!("Click to add to “{}” · right-click a luminaire to delete it · Ctrl+Z to undo", app.groups[g].name),
@@ -25,6 +32,8 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
             PlanTool::Openings => {
                 "Click a wall to add a window · click inside the room to add a rooflight · drag windows along the walls".to_string()
             }
+            PlanTool::Trace => "Click inside an outline, or click the room's corners · Enter finishes · wheel zooms, drag pans"
+                .to_string(),
             PlanTool::Select => {
                 "Click or box-drag on the floor to select luminaires · drag to move · Ctrl+Z to undo"
                     .to_string()
@@ -32,7 +41,7 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
         };
         ui.label(egui::RichText::new(hint).weak());
     });
-    if app.plan_tool != PlanTool::Area {
+    if !matches!(app.plan_tool, PlanTool::Area | PlanTool::Trace) {
         ui.horizontal_wrapped(|ui| {
             let s = &mut app.snap;
             ui.checkbox(&mut s.grid, "Snap to");
@@ -50,15 +59,18 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
             ui.label(egui::RichText::new("hold Alt to place freely").weak().small());
         });
     }
-    if !ui.ctx().text_edit_focused() {
+    if !ui.ctx().text_edit_focused() && app.plan_tool != PlanTool::Trace {
         crate::selection::keys(ui.ctx(), app);
     }
-    if app.plan_tool != PlanTool::Area {
+    if !matches!(app.plan_tool, PlanTool::Area | PlanTool::Trace) {
         crate::selection::selection_bar(ui, app);
     }
     let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
     let full = resp.rect;
     let legend_w = 70.0;
+    // The legend keeps its strip; zoomed-in drawing stays left of it.
+    let legend_painter = painter.clone();
+    let painter = painter.with_clip_rect(Rect::from_min_max(full.min, Pos2::new(full.right() - legend_w, full.bottom())));
     // Left margin leaves room for the width dimension label.
     let area = Rect::from_min_max(full.min + Vec2::new(64.0, 24.0), full.max - Vec2::new(24.0 + legend_w, 36.0));
     if app.outline.len() < 3 {
@@ -66,20 +78,53 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
     }
     let (min, max) = bounds(&app.outline);
     let span = max - min;
-    let scale = (area.width() as f64 / span.x).min(area.height() as f64 / span.y) as f32;
-    if !(scale.is_finite() && scale > 0.0) {
+    // The view fits the room, or the whole floor plan while taking the room from it.
+    let trace = app.plan_tool == PlanTool::Trace && app.room.underlay.is_some();
+    if trace != app.plan_framed_underlay {
+        app.plan_framed_underlay = trace;
+        app.plan_zoom = 1.0;
+        app.plan_centre = None;
+    }
+    let (fmin, fmax) = match app.room.underlay.as_ref().filter(|_| trace).and_then(|u| u.bounds()) {
+        Some((a, b)) => (a.min(min), b.max(max)),
+        None => (min, max),
+    };
+    let fspan = (fmax - fmin).max(DVec2::splat(1e-6));
+    let fit = (area.width() as f64 / fspan.x).min(area.height() as f64 / fspan.y);
+    if !(fit.is_finite() && fit > 0.0) {
         return;
     }
-    let size = Vec2::new(span.x as f32 * scale, span.y as f32 * scale);
-    let origin = Pos2::new(area.center().x - size.x / 2.0, area.center().y + size.y / 2.0);
+    let mid = area.center();
+    let home = (fmin + fmax) * 0.5;
+    // Wheel or pinch zooms about the pointer; the middle button pans (any button with the room tool).
+    if let Some(hover) = resp.hover_pos() {
+        let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y as f64, i.zoom_delta() as f64));
+        let factor = (scroll * 0.003).exp() * pinch;
+        if (factor - 1.0).abs() > 1e-6 {
+            let rel = |s: f64| DVec2::new((hover.x - mid.x) as f64 / s, -(hover.y - mid.y) as f64 / s);
+            let w = app.plan_centre.unwrap_or(home) + rel(fit * app.plan_zoom);
+            app.plan_zoom = (app.plan_zoom * factor).clamp(0.5, 500.0);
+            app.plan_centre = Some(w - rel(fit * app.plan_zoom));
+        }
+    }
+    if resp.dragged_by(PointerButton::Middle) || (trace && resp.dragged_by(PointerButton::Primary)) {
+        let d = resp.drag_delta();
+        let s = fit * app.plan_zoom;
+        app.plan_centre = Some(app.plan_centre.unwrap_or(home) - DVec2::new(d.x as f64 / s, -d.y as f64 / s));
+    }
+    let scale = (fit * app.plan_zoom) as f32;
+    let centre = app.plan_centre.unwrap_or(home);
     // World (x right, y up) → screen, and back.
-    let to_screen =
-        |x: f64, y: f64| Pos2::new(origin.x + (x - min.x) as f32 * scale, origin.y - (y - min.y) as f32 * scale);
-    let to_world = |p: Pos2| DVec2::new(min.x + ((p.x - origin.x) / scale) as f64, min.y + ((origin.y - p.y) / scale) as f64);
+    let to_screen = |x: f64, y: f64| Pos2::new(mid.x + (x - centre.x) as f32 * scale, mid.y - (y - centre.y) as f32 * scale);
+    let to_world = |p: Pos2| DVec2::new(centre.x + ((p.x - mid.x) / scale) as f64, centre.y - ((p.y - mid.y) / scale) as f64);
     let screen_poly = |pts: &[DVec2]| pts.iter().map(|p| to_screen(p.x, p.y)).collect::<Vec<_>>();
 
     for piece in geometry::convex_pieces(&app.outline) {
         painter.add(Shape::convex_polygon(screen_poly(&piece), ui.visuals().extreme_bg_color, Stroke::NONE));
+    }
+    if trace {
+        trace_view(ui, app, &resp, &painter, &to_screen, &to_world, scale, full);
+        return;
     }
 
     // Electric light (lx) or daylight factor (%).
@@ -114,6 +159,11 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
                 }
             }
         }
+    }
+
+    if let Some(u) = app.room.underlay.as_ref().filter(|u| u.show) {
+        let colour = ui.visuals().text_color().gamma_multiply(0.45);
+        u.draw(&painter, &to_screen, crate::underlay::visible_world(full, &to_world), colour);
     }
 
     // Symbols are drawn at least 6 px thick.
@@ -181,7 +231,7 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
 
     // Drawing a new task area.
     if app.plan_tool == PlanTool::Area {
-        if resp.drag_started()
+        if resp.drag_started_by(PointerButton::Primary)
             && let Some(pos) = pointer
         {
             let w = to_world(pos);
@@ -190,7 +240,7 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
         if let (Some((start, _)), Some(pos)) = (app.area_draft, pointer) {
             app.area_draft = Some((start, to_world(pos)));
         }
-        if resp.drag_stopped()
+        if resp.drag_stopped_by(PointerButton::Primary)
             && let Some((a, b)) = app.area_draft.take()
         {
             let (lo, hi) = (a.min(b), a.max(b));
@@ -211,7 +261,7 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
         }
     }
 
-    if resp.drag_started()
+    if resp.drag_started_by(PointerButton::Primary)
         && app.plan_tool != PlanTool::Area
         && let Some(pos) = pointer
     {
@@ -275,7 +325,7 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
     if let (Some((start, _)), Some(pos)) = (app.select_box, pointer) {
         app.select_box = Some((start, to_world(pos)));
     }
-    if resp.drag_stopped()
+    if resp.drag_stopped_by(PointerButton::Primary)
         && let Some((a, b)) = app.select_box.take()
     {
         let (lo, hi) = (a.min(b), a.max(b));
@@ -353,7 +403,7 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
         }
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
     }
-    if resp.drag_stopped() {
+    if resp.drag_stopped_by(PointerButton::Primary) {
         app.dragging = None;
     }
     // Where a click would place a luminaire.
@@ -722,7 +772,7 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
 
     if has_shown {
         let bar = Rect::from_min_size(Pos2::new(full.right() - legend_w + 8.0, area.top()), Vec2::new(16.0, area.height()));
-        legend(&painter, bar, max_lux, unit, text);
+        legend(&legend_painter, bar, max_lux, unit, text);
     } else if app.daylight.is_none() {
         painter.text(
             room_rect.center(),
@@ -733,6 +783,123 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
         );
     }
 }
+/// The Room-from-plan tool: pick a closed outline from the floor plan, or click corners.
+#[allow(clippy::too_many_arguments)]
+fn trace_view(
+    ui: &egui::Ui,
+    app: &mut RGLightApp,
+    resp: &egui::Response,
+    painter: &Painter,
+    to_screen: &dyn Fn(f64, f64) -> Pos2,
+    to_world: &dyn Fn(Pos2) -> DVec2,
+    scale: f32,
+    full: Rect,
+) {
+    let accent = Color32::from_rgb(235, 120, 20);
+    let Some(u) = app.room.underlay.clone() else { return };
+    u.draw(painter, to_screen, crate::underlay::visible_world(full, to_world), ui.visuals().text_color().gamma_multiply(0.85));
+    let room: Vec<Pos2> = app.outline.iter().map(|p| to_screen(p.x, p.y)).collect();
+    painter.add(Shape::closed_line(room, Stroke::new(1.5, ui.visuals().strong_text_color().gamma_multiply(0.35))));
+
+    // Where a click would put the next corner: a drawing corner or line within 10 px, or
+    // with Shift straight across or up from the last corner.
+    let tol = 10.0 / scale as f64;
+    let ortho = ui.input(|i| i.modifiers.shift);
+    let hover = resp.hover_pos();
+    let target = hover.map(|p| {
+        let w = to_world(p);
+        match u.snap(w, tol) {
+            Some((q, corner)) => (q, Some(corner)),
+            None => {
+                let mut q = w;
+                if ortho && let Some(&last) = app.trace.last() {
+                    let d = q - last;
+                    if d.x.abs() >= d.y.abs() {
+                        q.y = last.y;
+                    } else {
+                        q.x = last.x;
+                    }
+                }
+                (q, None)
+            }
+        }
+    });
+    let closing = app.trace.len() >= 3 && hover.is_some_and(|p| to_screen(app.trace[0].x, app.trace[0].y).distance(p) <= 10.0);
+    // Before the first corner, a click away from drawing corners picks the outline around it.
+    let picked = if app.trace.is_empty() && !target.is_some_and(|t| t.1 == Some(true)) {
+        hover.and_then(|p| u.closed_outline_at(to_world(p)))
+    } else {
+        None
+    };
+    let mut finish = None;
+    if resp.clicked() {
+        if let Some(pts) = &picked {
+            finish = Some(pts.clone());
+        } else if closing {
+            finish = Some(app.trace.clone());
+        } else if let Some((q, _)) = target
+            && app.trace.last().is_none_or(|l| l.distance(q) > 1e-3)
+        {
+            app.trace.push(q);
+        }
+    }
+    if !ui.ctx().text_edit_focused() {
+        let (enter, esc, back) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape), i.key_pressed(Key::Backspace)));
+        if enter && app.trace.len() >= 3 {
+            finish = Some(app.trace.clone());
+        }
+        if esc {
+            app.trace.clear();
+        }
+        if back {
+            app.trace.pop();
+        }
+    }
+    if let Some(pts) = finish {
+        match crate::underlay::use_as_room(&mut app.room, &pts) {
+            Ok(msg) => {
+                app.log.push((true, msg));
+                app.trace.clear();
+                app.plan_tool = PlanTool::Select;
+            }
+            Err(e) => app.log.push((false, format!("Room not taken from the plan: {e}"))),
+        }
+        return;
+    }
+
+    if let Some(pts) = &picked {
+        crate::underlay::draw_outline_highlight(painter, pts, to_screen, accent);
+    }
+    let corners: Vec<Pos2> = app.trace.iter().map(|p| to_screen(p.x, p.y)).collect();
+    crate::underlay::draw_trace(painter, &corners, target.map(|t| to_screen(t.0.x, t.0.y)), closing, accent);
+    if let Some((q, snapped)) = target {
+        let s = to_screen(q.x, q.y);
+        match snapped {
+            Some(true) => {
+                painter.rect_stroke(Rect::from_center_size(s, Vec2::splat(10.0)), 0.0, Stroke::new(2.0, accent), egui::StrokeKind::Middle);
+            }
+            Some(false) => {
+                painter.circle_stroke(s, 5.0, Stroke::new(2.0, accent));
+            }
+            None => {}
+        }
+        if !resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+            resp.clone().on_hover_ui_at_pointer(|ui| {
+                ui.label(format!("x {:.3} m, y {:.3} m", q.x, q.y));
+                if let Some(&last) = app.trace.last() {
+                    ui.label(format!("length {:.3} m", last.distance(q)));
+                }
+                if closing {
+                    ui.label("click to close the outline");
+                } else if picked.is_some() {
+                    ui.label("click to use this outline as the room");
+                }
+            });
+        }
+    }
+}
+
 /// Vertical false-colour scale from 0 to `max` (in `unit`), labelled on the right.
 pub fn legend(painter: &Painter, bar: Rect, max: f64, unit: &str, text: Color32) {
     let decimals = if max < 20.0 { 1 } else { 0 };

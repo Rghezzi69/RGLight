@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/photometry", "crates/calc", "crates/rglight-app"]
+members = ["crates/photometry", "crates/calc", "crates/cad", "crates/rglight-app"]
 
 [workspace.package]
 version = "0.1.0"
