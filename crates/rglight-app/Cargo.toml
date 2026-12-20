@@ -50,6 +50,7 @@ icons = [
     "../../assets/icon/png/rglight-512@2x.png",
 ]
 binaries = [{ path = "rglight", main = true }]
+authors = ["Rghezzi69 <191959694+Rghezzi69@users.noreply.github.com>"]
 file-associations = [
     { extensions = ["rglight"], name = "RGLight project", description = "RGLight project", mime-type = "application/x-rglight" },
 ]
@@ -59,7 +60,10 @@ installer-mode = "currentUser"
 installer-icon = "../../assets/icon/rglight.ico"
 
 [package.metadata.packager.deb]
+package-name = "rglight"
 depends = ["libgtk-3-0", "libxkbcommon0"]
+# Lets Linux recognise .rglight files (the file association above names this type).
+files = { "../../assets/linux/rglight.xml" = "usr/share/mime/packages/rglight.xml" }
 
 [package.metadata.packager.macos]
 minimum-system-version = "11.0"

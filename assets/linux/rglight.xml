@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Tells Linux desktops that *.rglight files are RGLight projects (installed by the .deb). -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-rglight">
+    <comment>RGLight project</comment>
+    <glob pattern="*.rglight"/>
+    <generic-icon name="rglight"/>
+  </mime-type>
+</mime-info>
