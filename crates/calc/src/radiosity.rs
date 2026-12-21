@@ -500,6 +500,112 @@ pub struct RadiositySolution {
     pub exitance: Vec<f64>,
     pub occluders: Occluders,
     pub iterations: usize,
+    /// Surfaces of other rooms seen through openings into them, lighting this room.
+    pub beyond: Vec<Beyond>,
+}
+
+/// A patch of another room seen through an opening, in this room's coordinates.
+#[derive(Clone, Debug)]
+pub struct BeyondPatch {
+    pub polygon: Vec<DVec3>,
+    pub normal: DVec3,
+    /// Light leaving it (lm/m²).
+    pub exitance: f64,
+}
+
+/// The surfaces of a room next door, seen through an opening between the rooms. Their light
+/// keeps its direction: a point gets the light of each surface it sees through the opening.
+#[derive(Clone, Debug, Default)]
+pub struct Beyond {
+    pub patches: Vec<BeyondPatch>,
+    /// The opening: a convex planar polygon in this room's coordinates.
+    pub portal: Vec<DVec3>,
+    /// What blocks lines of sight in the other room, in its own coordinates.
+    pub occluders: Option<Occluders>,
+    /// Add to a point of the other room to get this room's coordinates.
+    pub shift: DVec3,
+    /// Share of the light the opening passes.
+    pub transmittance: f64,
+}
+
+impl Beyond {
+    /// Illuminance at `point` of this room facing `normal` from the surfaces beyond the
+    /// opening; `here`: what blocks lines of sight in this room.
+    pub fn at(&self, point: DVec3, normal: DVec3, here: Option<&Occluders>) -> f64 {
+        let n = normal.normalize_or_zero();
+        self.transmittance
+            * self.patches.iter().filter(|p| p.exitance > 0.0).map(|p| p.exitance * self.factor(point, n, p, here)).sum::<f64>()
+    }
+
+    /// Configuration factor from `point` to the part of patch `p` seen through the opening.
+    pub fn factor(&self, point: DVec3, n: DVec3, p: &BeyondPatch, here: Option<&Occluders>) -> f64 {
+        let Some(q) = seen_through(point, &p.polygon, &self.portal) else { return 0.0 };
+        let f = form_factor_point_to_polygon(point, n, &q);
+        if f <= 0.0 {
+            return 0.0;
+        }
+        // The ray to the middle of the part seen: where it crosses the opening, and where it
+        // meets the patch.
+        let x = q.iter().copied().sum::<DVec3>() / q.len() as f64;
+        let dir = (x - point).normalize();
+        let dn = dir.dot(p.normal);
+        if dn >= -1e-12 {
+            return 0.0;
+        }
+        let hit = point + dir * ((p.polygon[0] - point).dot(p.normal) / dn);
+        if here.is_some_and(|o| o.blocked(point, x - dir * 1e-6)) {
+            return 0.0;
+        }
+        if self.occluders.as_ref().is_some_and(|o| o.blocked(x + dir * 1e-6 - self.shift, hit + p.normal * 1e-6 - self.shift)) {
+            return 0.0;
+        }
+        f
+    }
+}
+
+/// The part of the convex polygon `poly` that `p` sees through the convex planar polygon
+/// `piece` lying between them, on the plane of `piece`; None when nothing is seen.
+pub(crate) fn seen_through(p: DVec3, poly: &[DVec3], piece: &[DVec3]) -> Option<Vec<DVec3>> {
+    if piece.len() < 3 {
+        return None;
+    }
+    let o = piece[0];
+    let m = (piece[1] - o).cross(piece[2] - o).normalize_or_zero();
+    let sp = (p - o).dot(m);
+    if sp.abs() < 1e-9 {
+        return None;
+    }
+    // Keep the part of the polygon beyond the plane of the piece, seen from p.
+    let beyond = |q: DVec3| -(q - o).dot(m) * sp.signum();
+    let k = poly.len();
+    let mut kept: Vec<DVec3> = Vec::with_capacity(k + 2);
+    for i in 0..k {
+        let (a, b) = (poly[i], poly[(i + 1) % k]);
+        let (da, db) = (beyond(a), beyond(b));
+        if da >= 0.0 {
+            kept.push(a);
+        }
+        if (da >= 0.0) != (db >= 0.0) {
+            kept.push(a + (b - a) * (da / (da - db)));
+        }
+    }
+    if kept.len() < 3 {
+        return None;
+    }
+    // Central projection from p onto the plane, then into its 2D coordinates.
+    let e1 = (piece[1] - o).normalize();
+    let e2 = m.cross(e1);
+    let flat = |q: DVec3| DVec2::new((q - o).dot(e1), (q - o).dot(e2));
+    let ccw = |v: Vec<DVec2>| if geometry::signed_area(&v) < 0.0 { v.into_iter().rev().collect() } else { v };
+    let projected: Vec<DVec2> = kept
+        .iter()
+        .map(|&q| {
+            let dq = (q - o).dot(m);
+            flat(p + (q - p) * (sp / (sp - dq)))
+        })
+        .collect();
+    let clipped = geometry::clip_convex(&ccw(projected), &ccw(piece.iter().map(|&q| flat(q)).collect()));
+    (clipped.len() >= 3 && geometry::signed_area(&clipped).abs() > 1e-12).then(|| clipped.iter().map(|v| o + e1 * v.x + e2 * v.y).collect())
 }
 
 impl RadiositySolution {
@@ -546,7 +652,8 @@ impl RadiositySolution {
                     m * f
                 }
             })
-            .sum()
+            .sum::<f64>()
+            + self.beyond.iter().map(|b| b.at(point, n, occ)).sum::<f64>()
     }
 }
 
@@ -605,7 +712,7 @@ impl Prepared {
                     *d += self.received(i, &emitted);
                 }
             }
-            return RadiositySolution { patches, direct, exitance: emitted, occluders, iterations: 0 };
+            return RadiositySolution { patches, direct, exitance: emitted, occluders, iterations: 0, beyond: Vec::new() };
         };
         let mut m: Vec<f64> = patches.iter().zip(&direct).zip(&emitted).map(|((p, e), s)| s + p.reflectance * e).collect();
         let mut iterations = 0;
@@ -624,7 +731,7 @@ impl Prepared {
                 break;
             }
         }
-        RadiositySolution { patches, direct, exitance: m, occluders, iterations }
+        RadiositySolution { patches, direct, exitance: m, occluders, iterations, beyond: Vec::new() }
     }
 }
 

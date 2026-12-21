@@ -27,6 +27,20 @@ Notable changes to RGLight, newest first. Dates are when the version was release
 - New accuracy case TC22 (CIE general skies and the Perez sky). TC20's limit for one hour
   of the year is now 3 %, as the sky between the points of the sky grid is interpolated.
 - Projects save as version 13.
+- Daylight between rooms: daylight passes through doors and internal glazing, as electric
+  light does. A point sees the sky, the ground and buildings outside through a window of the
+  room next door and the opening between the rooms, the sun shines through both, and the
+  daylight reflected next door comes through too. A room with no windows of its own gets a
+  daylight factor and sunlight from its neighbours. Hours of sun and the year still count
+  only a room's own windows and rooflights.
+- The plan shows two decimals for values under 1 (such as a daylight factor of 0.02 % in a
+  room lit only through a door), so they no longer all read 0.0.
+- Light reflected in the room next door now reaches a room as the light of the surfaces seen
+  through the opening, so it keeps its direction, instead of being spread evenly from the
+  opening. Electric light between rooms changes a little: in the hardest check (one room
+  cut in two by a fully open wall), the far half was up to 4.5 % low and now matches within
+  0.1 %.
+- New accuracy case TC23 (daylight between rooms); TC19's limit is now 1 %.
 
 ## [0.3.0] - 2026-12-21
 

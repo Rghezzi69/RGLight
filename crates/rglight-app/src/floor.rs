@@ -295,22 +295,22 @@ pub struct FloorResult {
     pub others: Vec<OtherRoom>,
 }
 
-/// Solve the whole floor. `active_prepared` and `active_luminaires` are those of the room on
-/// screen; the other rooms are prepared here, reusing `cache` (by room index) when their
+/// The rooms of a floor ready for the calculation: the scene of each (with the openings its
+/// neighbours' doors add, without the outside obstructions) and its prepared patches.
+pub struct FloorRooms {
+    pub scenes: Vec<Scene>,
+    pub prepared: Vec<Arc<Prepared>>,
+}
+
+/// Prepare every room of the floor. The room on screen comes as `active` (its scene and
+/// prepared patches); the others are prepared here, reusing `cache` (by room index) when their
 /// scene has not changed.
-pub fn solve(
-    plan: &FloorPlan,
-    active_prepared: &Arc<Prepared>,
-    active_luminaires: &[LuminaireInstance],
-    library: &[Arc<LibraryEntry>],
-    cache: &mut std::collections::HashMap<usize, (Scene, Arc<Prepared>)>,
-) -> FloorResult {
-    let mut prepared: Vec<Arc<Prepared>> = Vec::new();
-    let mut lums: Vec<Vec<LuminaireInstance>> = Vec::new();
+pub fn prepare_rooms(plan: &FloorPlan, active: (&Scene, &Arc<Prepared>), cache: &mut std::collections::HashMap<usize, (Scene, Arc<Prepared>)>) -> FloorRooms {
+    let mut out = FloorRooms { scenes: Vec::new(), prepared: Vec::new() };
     for (k, e) in plan.entries.iter().enumerate() {
         if k == plan.active {
-            prepared.push(active_prepared.clone());
-            lums.push(active_luminaires.to_vec());
+            out.scenes.push(active.0.clone());
+            out.prepared.push(active.1.clone());
             continue;
         }
         let mut scene = scene(&e.room, &e.outline, false);
@@ -319,13 +319,125 @@ pub fn solve(
             Some((s, p)) if *s == scene => p.clone(),
             _ => {
                 let p = Arc::new(calc::radiosity::prepare(&scene));
-                cache.insert(e.index, (scene, p.clone()));
+                cache.insert(e.index, (scene.clone(), p.clone()));
                 p
             }
         };
-        prepared.push(p);
-        lums.push(luminaires(&e.room, &e.groups, &e.outline, library).luminaires);
+        out.scenes.push(scene);
+        out.prepared.push(p);
     }
+    out
+}
+
+/// Whether daylight reaches the room on screen through doors from a room with windows or
+/// rooflights.
+pub fn daylight_reaches(plan: &FloorPlan) -> bool {
+    let mut seen = vec![false; plan.entries.len()];
+    seen[plan.active] = true;
+    let mut stack = vec![plan.active];
+    while let Some(r) = stack.pop() {
+        for l in &plan.doors.links {
+            for (x, y) in [(l.a.0, l.b.0), (l.b.0, l.a.0)] {
+                if x == r && !seen[y] {
+                    seen[y] = true;
+                    stack.push(y);
+                }
+            }
+        }
+    }
+    plan.entries.iter().enumerate().any(|(k, e)| k != plan.active && seen[k] && e.room.daylight_openings())
+}
+
+/// What decides the daylight of a floor, to know when it must be calculated again: each
+/// room's scene with its outside obstructions, where it sits and its workplane grid, and the
+/// links between the rooms.
+pub type FloorKey = (Vec<(Scene, DVec2, [f64; 3])>, Vec<Link>);
+
+/// The scene of room `k` of the floor for daylight: with its outside obstructions.
+fn daylight_scene(plan: &FloorPlan, rooms: &FloorRooms, k: usize) -> Scene {
+    let mut s = rooms.scenes[k].clone();
+    s.obstructions = plan.entries[k].room.obstructions.iter().map(crate::obstructions::ObstructionItem::to_calc).collect();
+    s
+}
+
+/// The inputs the daylight of the floor depends on, besides the sky and the sun.
+pub fn daylight_key(plan: &FloorPlan, rooms: &FloorRooms) -> FloorKey {
+    let per_room = plan
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(k, e)| {
+            let (_, margin, spacing) = crate::app::workplane_grid(&e.room, &e.outline);
+            (daylight_scene(plan, rooms, k), e.origin, [e.room.workplane, margin, spacing])
+        })
+        .collect();
+    (per_room, plan.doors.links.clone())
+}
+
+/// Daylight factors on the whole floor, with each room's openings as sources.
+pub fn daylight_factor(plan: &FloorPlan, rooms: &FloorRooms, settings: calc::daylight::DaylightSettings) -> (calc::floor::FloorDaylight, Vec<calc::daylight::Daylight>) {
+    let daylights: Vec<calc::daylight::Daylight> = (0..plan.entries.len()).map(|k| calc::daylight::Daylight::new(&daylight_scene(plan, rooms, k), settings)).collect();
+    let sol = solve_floor_daylight(plan, rooms, &daylights, calc::floor::Outdoor { sky: 1.0, sun: None });
+    (sol, daylights)
+}
+
+/// Daylight on the whole floor at one moment. The blinds of the room on screen are those in
+/// `active_closed`; the other rooms' follow `blinds` (by the LM-83 rule on their own
+/// workplane when automatic). Also gives each room's openings as sources and the blinds closed.
+pub fn moment(
+    plan: &FloorPlan,
+    rooms: &FloorRooms,
+    moment: calc::daylight::Moment,
+    blinds: crate::sunlight::BlindMode,
+    active_closed: &[usize],
+) -> (calc::floor::FloorDaylight, Vec<calc::daylight::Daylight>) {
+    use crate::sunlight::BlindMode;
+    let daylights: Vec<calc::daylight::Daylight> = (0..plan.entries.len())
+        .map(|k| {
+            let scene = daylight_scene(plan, rooms, k);
+            let closed = if k == plan.active {
+                active_closed.to_vec()
+            } else {
+                match blinds {
+                    BlindMode::Open => Vec::new(),
+                    BlindMode::Closed => calc::daylight::Daylight::new(&scene, Default::default()).with_blinds(),
+                    BlindMode::Automatic => {
+                        let e = &plan.entries[k];
+                        let (g, _, _) = crate::app::workplane_grid(&e.room, &e.outline);
+                        let points: Vec<(DVec3, DVec3)> =
+                            (0..g.nv).flat_map(|j| (0..g.nu).map(move |i| (i, j))).filter(|&(i, j)| g.is_active(i, j)).map(|(i, j)| (g.point(i, j), g.normal)).collect();
+                        calc::daylight::moment_blinds(&scene, &rooms.prepared[k], moment, &points)
+                    }
+                }
+            };
+            calc::daylight::moment_daylight(&scene, moment, &closed)
+        })
+        .collect();
+    let (sky, sun) = moment.outdoor();
+    let sol = solve_floor_daylight(plan, rooms, &daylights, calc::floor::Outdoor { sky, sun: sun.map(|s| (s, moment.direct_normal)) });
+    (sol, daylights)
+}
+
+fn solve_floor_daylight(plan: &FloorPlan, rooms: &FloorRooms, daylights: &[calc::daylight::Daylight], outdoor: calc::floor::Outdoor) -> calc::floor::FloorDaylight {
+    let list: Vec<calc::floor::DaylightRoom> = plan
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(k, e)| calc::floor::DaylightRoom { prepared: &rooms.prepared[k], daylight: &daylights[k], origin: e.origin })
+        .collect();
+    calc::floor::solve_daylight(&list, &plan.doors.links, outdoor, 1e-4)
+}
+
+/// Solve the electric light of the whole floor; `active_luminaires` are those of the room on
+/// screen.
+pub fn solve(plan: &FloorPlan, rooms: &FloorRooms, active_luminaires: &[LuminaireInstance], library: &[Arc<LibraryEntry>]) -> FloorResult {
+    let prepared = &rooms.prepared;
+    let lums: Vec<Vec<LuminaireInstance>> = plan
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(k, e)| if k == plan.active { active_luminaires.to_vec() } else { luminaires(&e.room, &e.groups, &e.outline, library).luminaires })
+        .collect();
     let rooms: Vec<calc::floor::FloorRoom> =
         plan.entries.iter().enumerate().map(|(k, e)| calc::floor::FloorRoom { prepared: &prepared[k], luminaires: &lums[k], origin: e.origin }).collect();
     let solution = calc::floor::solve(&rooms, &plan.doors.links, 1e-4);

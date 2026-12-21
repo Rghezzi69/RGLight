@@ -48,7 +48,7 @@
 //! Fresnel equations for one pane of refractive index 1.52.
 
 use crate::geometry;
-use crate::radiosity::{form_factor_point_to_polygon, Occluders, Patch, Prepared, RadiositySolution, Scene, Surface};
+use crate::radiosity::{form_factor_point_to_polygon, seen_through, Occluders, Patch, Prepared, RadiositySolution, Scene, Surface};
 use crate::{CalcGrid, GridResult};
 use glam::{DVec2, DVec3};
 use rayon::prelude::*;
@@ -590,6 +590,11 @@ impl Daylight {
     /// Sky plus externally reflected component (%) at `point` on a surface
     /// facing `normal`, with obstruction by `occluders`.
     pub fn direct_at(&self, point: DVec3, normal: DVec3, occluders: Option<&Occluders>) -> f64 {
+        self.direct_via(point, normal, occluders, None)
+    }
+
+    /// As [`Self::direct_at`], for a point that sees the openings only through `portal`.
+    fn direct_via(&self, point: DVec3, normal: DVec3, occluders: Option<&Occluders>, portal: Option<&Portal>) -> f64 {
         let n = normal.normalize_or_zero();
         let ground = self.settings.ground_luminance();
         let plain = self.obstructions.is_empty() && self.shades.is_empty();
@@ -605,7 +610,7 @@ impl Daylight {
             e += w * lum;
         };
         for a in &self.apertures {
-            self.through(a, point, n, occluders, &mut add);
+            self.through(a, point, n, occluders, portal, &mut add);
         }
         e
     }
@@ -642,7 +647,7 @@ impl Daylight {
             }
         };
         for a in &self.apertures {
-            self.through(a, point, n, occluders, &mut add);
+            self.through(a, point, n, occluders, None, &mut add);
         }
         (nodes, ground)
     }
@@ -702,7 +707,8 @@ impl Daylight {
         (nodes, ground)
     }
 
-    fn through(&self, a: &Aperture, p: DVec3, n: DVec3, occ: Option<&Occluders>, add: &mut dyn FnMut(&Aperture, DVec3, DVec3, f64)) {
+    #[allow(clippy::too_many_arguments)]
+    fn through(&self, a: &Aperture, p: DVec3, n: DVec3, occ: Option<&Occluders>, portal: Option<&Portal>, add: &mut dyn FnMut(&Aperture, DVec3, DVec3, f64)) {
         // Points on or outside the opening's plane see nothing through it.
         if (p - a.origin).dot(a.normal) <= 1e-9 {
             return;
@@ -741,12 +747,12 @@ impl Daylight {
                             let c = geometry::clip_convex(&ccw, part);
                             if c.len() >= 3 {
                                 let q: Vec<DVec3> = c.iter().map(|&v| lift(v)).collect();
-                                self.cell(a, p, n, &q, occ, add);
+                                self.cell(a, p, n, &q, occ, portal, add);
                             }
                         }
                         continue;
                     }
-                    self.cell(a, p, n, &poly, occ, add);
+                    self.cell(a, p, n, &poly, occ, portal, add);
                 }
             }
         }
@@ -755,21 +761,32 @@ impl Daylight {
     /// One cell: `add` gets π·τ·F (π·F through closed blinds), F being its configuration
     /// factor from the point, with the direction to its centre. With obstructions or shading
     /// outside, a cell whose corners see different things is split.
-    fn cell(&self, a: &Aperture, p: DVec3, n: DVec3, poly: &[DVec3], occ: Option<&Occluders>, add: &mut dyn FnMut(&Aperture, DVec3, DVec3, f64)) {
+    #[allow(clippy::too_many_arguments)]
+    fn cell(&self, a: &Aperture, p: DVec3, n: DVec3, poly: &[DVec3], occ: Option<&Occluders>, portal: Option<&Portal>, add: &mut dyn FnMut(&Aperture, DVec3, DVec3, f64)) {
         if (self.obstructions.is_empty() && self.shades.is_empty()) || a.closed.is_some() {
-            return self.cell_once(a, p, n, poly, occ, add);
+            return self.cell_once(a, p, n, poly, occ, portal, add);
         }
-        self.cell_split(a, p, n, poly, occ, 5, add)
+        self.cell_split(a, p, n, poly, occ, portal, 5, add)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn cell_split(&self, a: &Aperture, p: DVec3, n: DVec3, poly: &[DVec3], occ: Option<&Occluders>, depth: u32, add: &mut dyn FnMut(&Aperture, DVec3, DVec3, f64)) {
+    fn cell_split(
+        &self,
+        a: &Aperture,
+        p: DVec3,
+        n: DVec3,
+        poly: &[DVec3],
+        occ: Option<&Occluders>,
+        portal: Option<&Portal>,
+        depth: u32,
+        add: &mut dyn FnMut(&Aperture, DVec3, DVec3, f64),
+    ) {
         let centre = poly.iter().copied().sum::<DVec3>() / poly.len() as f64;
         let seen = |q: DVec3| self.outside(q, (q - p).normalize()).0;
         let first = seen(centre);
         // Corners nudged just inside, so a fin standing on the window's edge counts there.
         if depth == 0 || poly.iter().all(|&q| seen(q + (centre - q) * 1e-6) == first) {
-            return self.cell_once(a, p, n, poly, occ, add);
+            return self.cell_once(a, p, n, poly, occ, portal, add);
         }
         let mid = |x: DVec3, y: DVec3| (x + y) * 0.5;
         let mut pieces: Vec<Vec<DVec3>> = Vec::new();
@@ -786,11 +803,15 @@ impl Daylight {
             }
         }
         for q in &pieces {
-            self.cell_split(a, p, n, q, occ, depth - 1, add);
+            self.cell_split(a, p, n, q, occ, portal, depth - 1, add);
         }
     }
 
-    fn cell_once(&self, a: &Aperture, p: DVec3, n: DVec3, poly: &[DVec3], occ: Option<&Occluders>, add: &mut dyn FnMut(&Aperture, DVec3, DVec3, f64)) {
+    #[allow(clippy::too_many_arguments)]
+    fn cell_once(&self, a: &Aperture, p: DVec3, n: DVec3, poly: &[DVec3], occ: Option<&Occluders>, portal: Option<&Portal>, add: &mut dyn FnMut(&Aperture, DVec3, DVec3, f64)) {
+        if let Some(portal) = portal {
+            return self.cell_via(a, p, n, poly, occ, portal, add);
+        }
         let f = form_factor_point_to_polygon(p, n, poly);
         if f <= 0.0 {
             return;
@@ -810,6 +831,118 @@ impl Daylight {
         };
         add(a, centre, dir, PI * tau * f);
     }
+
+    /// A cell seen from a point of another room through `portal`: the part of the cell seen
+    /// through each piece of the portal, by central projection onto its plane.
+    #[allow(clippy::too_many_arguments)]
+    fn cell_via(&self, a: &Aperture, p: DVec3, n: DVec3, poly: &[DVec3], occ: Option<&Occluders>, portal: &Portal, add: &mut dyn FnMut(&Aperture, DVec3, DVec3, f64)) {
+        for piece in portal.pieces {
+            let Some(q) = seen_through(p, poly, piece) else { continue };
+            let f = form_factor_point_to_polygon(p, n, &q);
+            if f <= 0.0 {
+                continue;
+            }
+            // Where the ray to the middle of the part seen crosses the portal and meets the cell.
+            let x = q.iter().copied().sum::<DVec3>() / q.len() as f64;
+            let dir = (x - p).normalize();
+            let dn = dir.dot(a.normal);
+            if dn >= -1e-12 {
+                continue;
+            }
+            let centre = p + dir * ((a.origin - p).dot(a.normal) / dn);
+            if occ.is_some_and(|o| o.blocked(x + dir * 1e-6, centre + a.normal * 1e-6)) || (portal.blocked_there)(x) {
+                continue;
+            }
+            if a.closed.is_some() {
+                add(a, centre, dir, PI * f);
+                continue;
+            }
+            let tau = if a.glazed { a.transmittance * glazing_angle_factor(dir.dot(-a.normal)) } else { a.transmittance };
+            add(a, centre, dir, PI * tau * f);
+        }
+    }
+}
+
+/// An opening into another room that the light passes on its way to a point there: its convex
+/// pieces in this room's coordinates, and a test of whether something in the other room
+/// blocks the line from a crossing point on it to the point.
+struct Portal<'a> {
+    pieces: &'a [Vec<DVec3>],
+    blocked_there: &'a dyn Fn(DVec3) -> bool,
+}
+
+/// Where the segment from `a` to `b` crosses a convex planar polygon, if it does.
+pub(crate) fn crossing(a: DVec3, b: DVec3, poly: &[DVec3]) -> Option<DVec3> {
+    if poly.len() < 3 {
+        return None;
+    }
+    let n = (poly[1] - poly[0]).cross(poly[2] - poly[0]).normalize_or_zero();
+    let (da, db) = ((a - poly[0]).dot(n), (b - poly[0]).dot(n));
+    if da * db >= 0.0 {
+        return None;
+    }
+    let x = a + (b - a) * (da / (da - db));
+    let k = poly.len();
+    let mut sign = 0.0;
+    for i in 0..k {
+        let s = (poly[(i + 1) % k] - poly[i]).cross(x - poly[i]).dot(n);
+        if s.abs() < 1e-12 {
+            continue;
+        }
+        if sign == 0.0 {
+            sign = s.signum();
+        } else if s.signum() != sign {
+            return None;
+        }
+    }
+    Some(x)
+}
+
+/// Daylight from the openings of another room, seen through an opening between the rooms
+/// (a door or internal glazing) by the points of this room.
+#[derive(Clone, Debug)]
+pub struct Borrowed {
+    /// The other room's openings, in its own coordinates.
+    pub daylight: Daylight,
+    /// What blocks lines of sight in the other room.
+    pub occluders: Option<Occluders>,
+    /// Add to a point of the other room to get this room's coordinates.
+    pub shift: DVec3,
+    /// The convex pieces of the opening between the rooms, in the other room's coordinates.
+    pub portal: Vec<Vec<DVec3>>,
+    /// Share of the light the opening between the rooms passes.
+    pub transmittance: f64,
+}
+
+impl Borrowed {
+    /// The other room's sky, ground and buildings seen through the opening (sky units, like
+    /// [`Daylight::direct_at`]) at `point` of this room; `here`: what blocks lines of sight here.
+    pub fn sky_at(&self, point: DVec3, normal: DVec3, here: Option<&Occluders>) -> f64 {
+        self.via(point, here, |p, portal| self.daylight.direct_via(p, normal, self.occluders.as_ref(), Some(portal)))
+    }
+
+    /// Direct sun through the other room's openings and the opening between the rooms, per
+    /// lux of direct normal illuminance.
+    pub fn sun_at(&self, point: DVec3, normal: DVec3, sun: DVec3, here: Option<&Occluders>) -> f64 {
+        self.via(point, here, |p, portal| self.daylight.sun_via(p, normal, sun, self.occluders.as_ref(), Some(portal)))
+    }
+
+    /// [`Self::sun_at`] averaged over a patch of this room.
+    pub fn sun_on_patch(&self, p: &Patch, sun: DVec3, here: Option<&Occluders>) -> f64 {
+        if p.normal.dot(sun) <= 0.0 || sun.z <= 0.0 {
+            return 0.0;
+        }
+        patch_average(p, |q| self.sun_at(q, p.normal, sun, here))
+    }
+
+    fn via(&self, point: DVec3, here: Option<&Occluders>, f: impl Fn(DVec3, &Portal) -> f64) -> f64 {
+        let blocked = |x: DVec3| {
+            let x = x + self.shift;
+            here.is_some_and(|o| o.blocked(x + (point - x) * 1e-6, point))
+        };
+        let portal = Portal { pieces: &self.portal, blocked_there: &blocked };
+        self.transmittance * f(point - self.shift, &portal)
+    }
 }
 
 /// Daylight in a room: the inter-reflected solution and the sources.
@@ -818,12 +951,15 @@ pub struct DaylightSolution {
     /// Daylight factor (%) on each surface patch, after inter-reflection.
     pub radiosity: RadiositySolution,
     pub daylight: Daylight,
+    /// Daylight from the openings of other rooms, through doors and internal glazing.
+    pub borrowed: Vec<Borrowed>,
 }
 
 impl DaylightSolution {
-    /// Sky + externally reflected component at a point (%).
+    /// Sky + externally reflected component at a point (%), with what comes through doors.
     pub fn direct_at(&self, point: DVec3, normal: DVec3) -> f64 {
-        self.daylight.direct_at(point, normal, self.radiosity.occluders())
+        let occ = self.radiosity.occluders();
+        self.daylight.direct_at(point, normal, occ) + self.borrowed.iter().map(|b| b.sky_at(point, normal, occ)).sum::<f64>()
     }
 
     /// Daylight factor at a point (%): direct plus internally reflected.
@@ -994,7 +1130,7 @@ pub fn solve_daylight(daylight: Daylight, prepared: &Prepared, tolerance: f64) -
             _ => daylight.direct_at(p.centre + p.normal * 1e-6, p.normal, occ),
         })
         .collect();
-    DaylightSolution { radiosity: prepared.solve(direct, tolerance), daylight }
+    DaylightSolution { radiosity: prepared.solve(direct, tolerance), daylight, borrowed: Vec::new() }
 }
 
 /// Solve the daylight in a prepared scene. Without openings every value is 0.
@@ -1022,6 +1158,11 @@ pub struct Moment {
 }
 
 impl Moment {
+    /// The sky's scale from sky units to lux, and the sun when it shines.
+    pub fn outdoor(&self) -> (f64, Option<DVec3>) {
+        (self.diffuse_horizontal / OUTDOOR, self.sun.filter(|_| self.direct_normal > 0.0))
+    }
+
     /// Sky settings for the diffuse part, as a percentage of the sky's horizontal
     /// illuminance; the ground outside is lit by the sky and the sun.
     fn sky_settings(&self) -> DaylightSettings {
@@ -1036,6 +1177,11 @@ impl Daylight {
     /// illuminance: τ(θ)·cos ε when the ray towards the sun leaves through an opening
     /// without being blocked, 0 otherwise.
     pub fn sun_at(&self, point: DVec3, normal: DVec3, sun: DVec3, occluders: Option<&Occluders>) -> f64 {
+        self.sun_via(point, normal, sun, occluders, None)
+    }
+
+    /// As [`Self::sun_at`], for a point that sees the openings only through `portal`.
+    fn sun_via(&self, point: DVec3, normal: DVec3, sun: DVec3, occluders: Option<&Occluders>, portal: Option<&Portal>) -> f64 {
         let cos_e = normal.normalize_or_zero().dot(sun);
         if cos_e <= 0.0 || sun.z <= 0.0 {
             return 0.0;
@@ -1068,7 +1214,18 @@ impl Daylight {
                 {
                     return 0.0;
                 }
-                if occluders.is_some_and(|o| o.blocked(point, hit + a.normal * 1e-6)) {
+                // From another room: the ray must pass the portal, unblocked on both sides of it.
+                let from = match portal {
+                    None => point,
+                    Some(portal) => {
+                        let Some(x) = portal.pieces.iter().find_map(|q| crossing(point, hit, q)) else { return 0.0 };
+                        if (portal.blocked_there)(x) {
+                            return 0.0;
+                        }
+                        x + sun * 1e-6
+                    }
+                };
+                if occluders.is_some_and(|o| o.blocked(from, hit + a.normal * 1e-6)) {
                     return 0.0;
                 }
                 // Buildings and shading outside cast shadows.
@@ -1087,35 +1244,42 @@ impl Daylight {
     /// points in each triangle of it, so a patch partly in the sun gets its share and the
     /// light it reflects changes smoothly as the sun moves.
     pub fn sun_on_patch(&self, p: &Patch, sun: DVec3, occluders: Option<&Occluders>) -> f64 {
-        const N: f64 = 4.0;
         if p.normal.dot(sun) <= 0.0 || sun.z <= 0.0 {
             return 0.0;
         }
-        let a = p.polygon[0] + p.normal * 1e-6;
-        let (mut sum, mut area) = (0.0, 0.0);
-        for k in 1..p.polygon.len().saturating_sub(1) {
-            let (b, c) = (p.polygon[k] + p.normal * 1e-6, p.polygon[k + 1] + p.normal * 1e-6);
-            let w = (b - a).cross(c - a).length();
-            if w <= 0.0 {
-                continue;
-            }
-            // Centroids of the 16 small triangles of a 4 × 4 subdivision.
-            let mut s = 0.0;
-            for i in 0..4 {
-                for j in 0..4 - i {
-                    let at = |u: f64, v: f64| self.sun_at(a + (b - a) * (u / N) + (c - a) * (v / N), p.normal, sun, occluders);
-                    s += at(i as f64 + 1.0 / 3.0, j as f64 + 1.0 / 3.0);
-                    if i + j < 3 {
-                        s += at(i as f64 + 2.0 / 3.0, j as f64 + 2.0 / 3.0);
-                    }
+        patch_average(p, |q| self.sun_at(q, p.normal, sun, occluders))
+    }
+}
+
+/// The average of `f` over a patch, from 16 points in each triangle of it.
+fn patch_average(p: &Patch, f: impl Fn(DVec3) -> f64) -> f64 {
+    const N: f64 = 4.0;
+    let a = p.polygon[0] + p.normal * 1e-6;
+    let (mut sum, mut area) = (0.0, 0.0);
+    for k in 1..p.polygon.len().saturating_sub(1) {
+        let (b, c) = (p.polygon[k] + p.normal * 1e-6, p.polygon[k + 1] + p.normal * 1e-6);
+        let w = (b - a).cross(c - a).length();
+        if w <= 0.0 {
+            continue;
+        }
+        // Centroids of the 16 small triangles of a 4 × 4 subdivision.
+        let mut s = 0.0;
+        for i in 0..4 {
+            for j in 0..4 - i {
+                let at = |u: f64, v: f64| f(a + (b - a) * (u / N) + (c - a) * (v / N));
+                s += at(i as f64 + 1.0 / 3.0, j as f64 + 1.0 / 3.0);
+                if i + j < 3 {
+                    s += at(i as f64 + 2.0 / 3.0, j as f64 + 2.0 / 3.0);
                 }
             }
-            sum += w * s / 16.0;
-            area += w;
         }
-        if area > 0.0 { sum / area } else { 0.0 }
+        sum += w * s / 16.0;
+        area += w;
     }
+    if area > 0.0 { sum / area } else { 0.0 }
+}
 
+impl Daylight {
     /// Hours of direct sun at `point` on a surface facing `normal`, over the steps of a
     /// day from [`crate::sun::day_steps`].
     pub fn sun_hours_at(&self, point: DVec3, normal: DVec3, steps: &[(DVec3, f64)], occluders: Option<&Occluders>) -> f64 {
@@ -1154,6 +1318,8 @@ pub struct MomentSolution {
     /// The openings as sources of the sky's diffuse light (in % of its horizontal illuminance).
     pub daylight: Daylight,
     pub moment: Moment,
+    /// Daylight from the openings of other rooms, through doors and internal glazing.
+    pub borrowed: Vec<Borrowed>,
 }
 
 impl MomentSolution {
@@ -1161,7 +1327,9 @@ impl MomentSolution {
     pub fn sun_at(&self, point: DVec3, normal: DVec3) -> f64 {
         match self.moment.sun {
             Some(s) if self.moment.direct_normal > 0.0 => {
-                self.moment.direct_normal * self.daylight.sun_at(point, normal, s, self.radiosity.occluders())
+                let occ = self.radiosity.occluders();
+                self.moment.direct_normal
+                    * (self.daylight.sun_at(point, normal, s, occ) + self.borrowed.iter().map(|b| b.sun_at(point, normal, s, occ)).sum::<f64>())
             }
             _ => 0.0,
         }
@@ -1169,7 +1337,9 @@ impl MomentSolution {
 
     /// Light from the sky and the ground outside arriving directly (lx).
     pub fn sky_at(&self, point: DVec3, normal: DVec3) -> f64 {
-        self.moment.diffuse_horizontal / OUTDOOR * self.daylight.direct_at(point, normal, self.radiosity.occluders())
+        let occ = self.radiosity.occluders();
+        let borrowed: f64 = self.borrowed.iter().map(|b| b.sky_at(point, normal, occ)).sum();
+        self.moment.diffuse_horizontal / OUTDOOR * (self.daylight.direct_at(point, normal, occ) + borrowed)
     }
 
     /// Sun, sky, ground and inter-reflected light at a point (lx).
@@ -1201,16 +1371,9 @@ pub fn moment_blinds(scene: &Scene, prepared: &Prepared, moment: Moment, points:
 
 /// Solve the daylight at one moment, with the blinds of the openings in `closed` closed.
 pub fn solve_moment_with(scene: &Scene, prepared: &Prepared, moment: Moment, closed: &[usize], tolerance: f64) -> MomentSolution {
-    let mut daylight = Daylight::new(scene, moment.sky_settings());
+    let daylight = moment_daylight(scene, moment, closed);
     let occ = prepared.occluders();
-    let scale = moment.diffuse_horizontal / OUTDOOR;
-    let sun = moment.sun.filter(|_| moment.direct_normal > 0.0);
-    if scale > 0.0 {
-        daylight.sun_on_obstructions = sun.map(|s| (s, moment.direct_normal / scale));
-        if !closed.is_empty() {
-            daylight = daylight.with_closed(closed);
-        }
-    }
+    let (scale, sun) = moment.outdoor();
     let direct: Vec<f64> = prepared
         .patches
         .par_iter()
@@ -1223,7 +1386,21 @@ pub fn solve_moment_with(scene: &Scene, prepared: &Prepared, moment: Moment, clo
             }
         })
         .collect();
-    MomentSolution { radiosity: prepared.solve(direct, tolerance), daylight, moment }
+    MomentSolution { radiosity: prepared.solve(direct, tolerance), daylight, moment, borrowed: Vec::new() }
+}
+
+/// The openings of a scene as sources at one moment (sky units), with the blinds of the
+/// openings in `closed` closed and the sun lighting the buildings outside.
+pub fn moment_daylight(scene: &Scene, moment: Moment, closed: &[usize]) -> Daylight {
+    let mut daylight = Daylight::new(scene, moment.sky_settings());
+    let (scale, sun) = moment.outdoor();
+    if scale > 0.0 {
+        daylight.sun_on_obstructions = sun.map(|s| (s, moment.direct_normal / scale));
+        if !closed.is_empty() {
+            daylight = daylight.with_closed(closed);
+        }
+    }
+    daylight
 }
 
 /// Illuminance (lx) at one moment on every point of a grid.

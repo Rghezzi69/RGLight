@@ -1036,8 +1036,8 @@ fn tc18_hours_of_sun() {
 /// 8 × 4 × 3 m room against two 4 × 4 × 3 m rooms joined by their whole shared wall, open;
 /// the floor of each half must get the same light (average of a 0.5 m grid of points,
 /// against the long room cut into 7200 patches). Direct light through the opening is
-/// exact; reflected light is passed on as diffuse, which keeps its amount but not its
-/// direction, so with a whole wall open (the hardest case) the far half is a few per cent low.
+/// exact; reflected light reaches the other room as the light of the surfaces seen through the
+/// opening, so it keeps its direction.
 #[test]
 fn tc19_light_between_rooms() {
     use calc::floor::{self, FloorRoom, Link};
@@ -1099,7 +1099,7 @@ fn tc19_light_between_rooms() {
         t.add(format!("floor of the other half, ρ = {rho}"), half(false), in_b);
     }
     let worst = t.finish();
-    assert!(worst < 0.05, "worst error {:.2} %", worst * 100.0);
+    assert!(worst < 0.01, "worst error {:.2} %", worst * 100.0);
 }
 
 // ------------------------------------------------- 20. a year of daylight
@@ -1485,4 +1485,168 @@ fn tc22_general_skies() {
     }
     let worst = t.finish();
     assert!(worst < 0.01, "worst error {:.3} %", worst * 100.0);
+}
+
+// ------------------------------------------------- 23. daylight between rooms
+
+/// Room A (4 × 4 × 3 m) has a window in wall 0 (y = 0: x 1–3 m, sill 1.0 m, head 2.2 m) and
+/// an opening in wall 2 (y = 4: x 1–3 m, 0–2.4 m high) into room B, the same size, just north
+/// of it. Light at a point of B from the sky seen through both openings, against brute force
+/// over the window keeping the rays that also pass the opening between the rooms.
+fn brute_force_through_door(sky: Sky, tau: impl Fn(f64) -> f64, door_tau: f64, p: DVec3, n: DVec3) -> f64 {
+    let k = 1000;
+    let (u, v) = (DVec3::X * 2.0, DVec3::Z * 1.2);
+    let origin = DVec3::new(1.0, 0.0, 1.0);
+    let da = u.cross(v).length() / (k * k) as f64;
+    let mut e = 0.0;
+    for i in 0..k {
+        for j in 0..k {
+            let s = origin + u * ((i as f64 + 0.5) / k as f64) + v * ((j as f64 + 0.5) / k as f64);
+            let d = s - p;
+            // Where the ray crosses y = 4, the plane of the opening between the rooms.
+            let c = p + d * ((4.0 - p.y) / d.y);
+            if !(1.0..=3.0).contains(&c.x) || !(0.0..=2.4).contains(&c.z) {
+                continue;
+            }
+            let d2 = d.length_squared();
+            let dir = d / d2.sqrt();
+            let (cos_r, cos_w) = (dir.dot(n), -dir.dot(DVec3::Y));
+            if cos_r > 0.0 && cos_w > 0.0 && dir.z >= 0.0 {
+                e += sky_luminance(sky, dir) * tau(cos_w) * door_tau * cos_r * cos_w / d2 * da;
+            }
+        }
+    }
+    e
+}
+
+fn two_rooms(window_tau: f64, glazed: bool, door: Placement, door_tau: f64, refl: Reflectances) -> (Scene, Scene) {
+    let mut a = Scene::rectangle(4.0, 4.0, 3.0, refl);
+    a.openings.push(Opening { placement: Placement::Wall { wall: 0, start: 1.0, end: 3.0, bottom: 1.0, top: 2.2 }, transmittance: window_tau, glazed, depth: 0.0, internal: false, shading: Default::default() });
+    let (back, front) = match door {
+        Placement::Wall { start, end, bottom, top, .. } => (
+            Placement::Wall { wall: 2, start: 4.0 - end, end: 4.0 - start, bottom, top },
+            Placement::Wall { wall: 0, start, end, bottom, top },
+        ),
+        p => (p, p),
+    };
+    a.openings.push(Opening { placement: back, transmittance: door_tau, glazed: false, depth: 0.0, internal: true, shading: Default::default() });
+    let mut b = Scene::rectangle(4.0, 4.0, 3.0, refl);
+    b.openings.push(Opening { placement: front, transmittance: door_tau, glazed: false, depth: 0.0, internal: true, shading: Default::default() });
+    (a, b)
+}
+
+/// Daylight between rooms. Sky light at points of room B seen through room A's window and the
+/// opening between the rooms, against brute force, for an open doorway and internal glazing,
+/// under the CIE overcast and a clear CIE sky; the sun through both, at points in and out of
+/// its patch and as the flux on B's floor. Then one 8 m room cut in two by a fully open wall,
+/// against the same room in one piece: daylight factors, and lux at a sunny moment.
+#[test]
+fn tc23_daylight_between_rooms() {
+    use calc::floor::{self, DaylightRoom, Link, Outdoor};
+    let mut t = Table::new("TC23 daylight between rooms");
+    let none = Reflectances { ceiling: 0.0, walls: 0.0, floor: 0.0 };
+    let door = Placement::Wall { wall: 0, start: 1.0, end: 3.0, bottom: 0.0, top: 2.4 };
+    let link = [Link { a: (0, 1), b: (1, 0), transmittance: 1.0 }];
+    let points = [
+        (DVec3::new(2.0, 1.0, 0.8), DVec3::Z),
+        (DVec3::new(1.5, 2.5, 0.8), DVec3::Z),
+        (DVec3::new(2.5, 1.0, 0.0), DVec3::Z),
+        (DVec3::new(2.0, 3.99, 1.2), -DVec3::Y),
+        (DVec3::new(3.5, 0.5, 0.8), DVec3::Z),
+    ];
+    let clear = Sky::cie(12, sun_vector(40.0, 160.0));
+    for (name, sky, glazed, window_tau, door_tau) in
+        [("overcast, open door", Sky::CieOvercast, false, 1.0, 1.0), ("clear sky, glazed window, glass between", clear, true, 0.7, 0.8)]
+    {
+        let (a, b) = two_rooms(window_tau, glazed, door, door_tau, none);
+        let (pa, pb) = (radiosity::prepare(&a), radiosity::prepare(&b));
+        let (da, db) = (Daylight::new(&a, DaylightSettings { sky, ground_reflectance: 0.0 }), Daylight::new(&b, DaylightSettings { sky, ground_reflectance: 0.0 }));
+        let rooms = [DaylightRoom { prepared: &pa, daylight: &da, origin: DVec2::ZERO }, DaylightRoom { prepared: &pb, daylight: &db, origin: DVec2::new(0.0, 4.0) }];
+        let links = [Link { transmittance: door_tau, ..link[0] }];
+        let sol = floor::solve_daylight(&rooms, &links, Outdoor { sky: 1.0, sun: None }, 1e-9);
+        let tau = |c: f64| if glazed { window_tau * daylight::glazing_angle_factor(c) } else { window_tau };
+        for (p, n) in points {
+            let got: f64 = sol.borrowed[1].iter().map(|b| b.sky_at(p, n, None)).sum();
+            let reference = brute_force_through_door(sky, tau, door_tau, p + DVec3::Y * 4.0, n);
+            t.add(format!("{name}: B ({}, {}, {})", p.x, p.y, p.z), reference, got);
+        }
+    }
+    // Sun from the south, 15° high: through the window and the open door onto B's floor.
+    let alt = 15f64;
+    let s = sun_vector(alt, 180.0);
+    let (a, b) = two_rooms(1.0, false, door, 0.8, none);
+    let (pa, pb) = (radiosity::prepare(&a), radiosity::prepare(&b));
+    let (da, db) = (Daylight::new(&a, DaylightSettings::default()), Daylight::new(&b, DaylightSettings::default()));
+    let rooms = [DaylightRoom { prepared: &pa, daylight: &da, origin: DVec2::ZERO }, DaylightRoom { prepared: &pb, daylight: &db, origin: DVec2::new(0.0, 4.0) }];
+    let sol = floor::solve_daylight(&rooms, &[Link { transmittance: 0.8, ..link[0] }], Outdoor { sky: 1.0, sun: Some((s, 1.0)) }, 1e-9);
+    let sun_b = |p: DVec3| sol.borrowed[1].iter().map(|b| b.sun_at(p, DVec3::Z, s, None)).sum::<f64>();
+    // Independent check: back along the sun, the ray must cross y = 4 within the door and y = 0 within the window.
+    let lit = |p: DVec3| {
+        let q = p + DVec3::Y * 4.0;
+        let at = |y: f64| q + s * ((y - q.y) / s.y);
+        let (c, w) = (at(4.0), at(0.0));
+        (1.0..=3.0).contains(&c.x) && (0.0..=2.4).contains(&c.z) && (1.0..=3.0).contains(&w.x) && (1.0..=2.2).contains(&w.z)
+    };
+    for (x, y) in [(2.0, 0.5), (1.2, 2.0), (2.8, 3.5), (0.5, 2.0), (3.5, 1.0)] {
+        let p = DVec3::new(x, y, 0.0);
+        let reference = if lit(p) { 0.8 * alt.to_radians().sin() } else { 0.0 };
+        t.add(format!("sun 15°: B floor ({x}, {y}) {}", if lit(p) { "in the patch" } else { "outside" }), reference, sun_b(p));
+    }
+    // Every floor point with y in 0–4 and x in 1–3 sees the sun through both: 8 m².
+    let (nx, ny) = (400, 400);
+    let flux: f64 = (0..nx)
+        .flat_map(|i| (0..ny).map(move |j| DVec3::new((i as f64 + 0.5) * 4.0 / nx as f64, (j as f64 + 0.5) * 4.0 / ny as f64, 0.0)))
+        .map(sun_b)
+        .sum::<f64>()
+        * 16.0
+        / (nx * ny) as f64;
+    t.add("sun 15°: flux on B's floor = 0.8 sin 15° × 8 m²", 0.8 * alt.to_radians().sin() * 8.0, flux);
+
+    // One room cut in two by a fully open wall, against the room in one piece.
+    for rho in [0.0, 0.5, 0.8] {
+        let refl = Reflectances { ceiling: rho, walls: rho, floor: rho };
+        let window = Opening { placement: Placement::Wall { wall: 0, start: 1.0, end: 3.0, bottom: 1.0, top: 2.2 }, transmittance: 1.0, glazed: false, depth: 0.0, internal: false, shading: Default::default() };
+        let mut whole = Scene::rectangle(4.0, 8.0, 3.0, refl);
+        whole.max_patches = 7200;
+        whole.openings.push(window);
+        let pw = radiosity::prepare(&whole);
+        let wall = Placement::Wall { wall: 0, start: 0.0, end: 4.0, bottom: 0.0, top: 3.0 };
+        let (a, b) = two_rooms(1.0, false, wall, 1.0, refl);
+        let (pa, pb) = (radiosity::prepare(&a), radiosity::prepare(&b));
+        let grid = |y0: f64| -> Vec<DVec3> { (0..8).flat_map(|i| (0..8).map(move |j| DVec3::new(0.25 + 0.5 * i as f64, y0 + 0.25 + 0.5 * j as f64, 0.0))).collect() };
+        let avg = |pts: Vec<DVec3>, f: &dyn Fn(DVec3) -> f64| pts.iter().map(|&p| f(p)).sum::<f64>() / pts.len() as f64;
+        let up = DVec3::Z;
+        // Daylight factors under the CIE overcast sky.
+        let settings = DaylightSettings { sky: Sky::CieOvercast, ground_reflectance: 0.2 };
+        let one = daylight::solve(&whole, &pw, settings, 1e-9);
+        let (da, db) = (Daylight::new(&a, settings), Daylight::new(&b, settings));
+        let rooms = [DaylightRoom { prepared: &pa, daylight: &da, origin: DVec2::ZERO }, DaylightRoom { prepared: &pb, daylight: &db, origin: DVec2::new(0.0, 4.0) }];
+        let sol = floor::solve_daylight(&rooms, &link, Outdoor { sky: 1.0, sun: None }, 1e-9);
+        let half = |r: usize, p: DVec3| {
+            let s = &sol.rooms[r];
+            let d = if r == 0 { &da } else { &db };
+            d.direct_at(p, up, None) + sol.borrowed[r].iter().map(|b| b.sky_at(p, up, None)).sum::<f64>() + s.indirect_at(p, up)
+        };
+        t.add(format!("cut room, DF near the window, ρ = {rho}"), avg(grid(0.0), &|p| one.df_at(p, up)), avg(grid(0.0), &|p| half(0, p)));
+        t.add(format!("cut room, DF in the far half, ρ = {rho}"), avg(grid(4.0), &|p| one.df_at(p, up)), avg(grid(0.0), &|p| half(1, p)));
+        // A sunny moment: Perez sky with the sun from the south-south-east, 35° high.
+        let sun = sun_vector(35.0, 165.0);
+        let moment = daylight::Moment { sun: Some(sun), direct_normal: 50000.0, diffuse_horizontal: 15000.0, sky: Sky::perez(sun, 50000.0, 15000.0), ground_reflectance: 0.2 };
+        let one = daylight::solve_moment(&whole, &pw, moment, 1e-9);
+        let (ma, mb) = (daylight::moment_daylight(&a, moment, &[]), daylight::moment_daylight(&b, moment, &[]));
+        let (scale, s) = moment.outdoor();
+        let rooms = [DaylightRoom { prepared: &pa, daylight: &ma, origin: DVec2::ZERO }, DaylightRoom { prepared: &pb, daylight: &mb, origin: DVec2::new(0.0, 4.0) }];
+        let sol = floor::solve_daylight(&rooms, &link, Outdoor { sky: scale, sun: s.map(|s| (s, moment.direct_normal)) }, 1e-9);
+        let lux = |r: usize, p: DVec3| {
+            let d = if r == 0 { &ma } else { &mb };
+            let b = &sol.borrowed[r];
+            scale * (d.direct_at(p, up, None) + b.iter().map(|b| b.sky_at(p, up, None)).sum::<f64>())
+                + moment.direct_normal * (d.sun_at(p, up, sun, None) + b.iter().map(|b| b.sun_at(p, up, sun, None)).sum::<f64>())
+                + sol.rooms[r].indirect_at(p, up)
+        };
+        t.add(format!("cut room, sunny moment near the window, ρ = {rho}"), avg(grid(0.0), &|p| one.lux_at(p, up)), avg(grid(0.0), &|p| lux(0, p)));
+        t.add(format!("cut room, sunny moment in the far half, ρ = {rho}"), avg(grid(4.0), &|p| one.lux_at(p, up)), avg(grid(0.0), &|p| lux(1, p)));
+    }
+    let worst = t.finish();
+    assert!(worst < 0.01, "worst error {:.2} %", worst * 100.0);
 }

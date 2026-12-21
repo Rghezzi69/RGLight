@@ -130,8 +130,8 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
     // Electric light (lx), daylight factor (%) or sunlight (lx).
     let layer = app.shown_layer();
     let shown = app.layer_grid(layer);
-    let (unit, decimals) = (layer.unit(), layer.decimals());
     let max_lux = shown.map_or(0.0, |r| r.stats.max).max(1e-9);
+    let (unit, decimals) = (layer.unit(), layer.decimals_up_to(max_lux));
     let has_shown = shown.is_some();
     if let Some(res) = shown {
         let g = &app.grid;
@@ -845,7 +845,7 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
     );
 
     // North arrow, when sunlight is calculated: plan up is turned by the north angle.
-    if app.room.sun.enabled && app.room.daylight_openings() {
+    if app.room.sun.enabled && app.daylight_in {
         let c = Pos2::new(full.right() - legend_w - 30.0, full.top() + 34.0);
         let a = (app.room.sun.north_deg as f32).to_radians();
         let dir = Vec2::new(a.sin(), -a.cos());
@@ -988,7 +988,7 @@ fn trace_view(
 
 /// Vertical false-colour scale from 0 to `max` (in `unit`), labelled on the right.
 pub fn legend(painter: &Painter, bar: Rect, max: f64, unit: &str, text: Color32) {
-    let decimals = if max < 20.0 { 1 } else { 0 };
+    let decimals = if max < 1.0 { 2 } else if max < 20.0 { 1 } else { 0 };
     let steps = 64;
     for s in 0..steps {
         let t0 = s as f32 / steps as f32;

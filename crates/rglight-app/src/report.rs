@@ -734,7 +734,7 @@ fn plan_page(r: &mut Report, app: &RGLightApp, layer: Layer) {
         Layer::SunYear => "Plan: hours of direct sun over a year",
     });
     let shown = app.layer_grid(layer);
-    let (unit, decimals) = (layer.unit(), layer.decimals());
+    let (unit, decimals) = (layer.unit(), layer.decimals_up_to(shown.map_or(0.0, |r| r.stats.max)));
     if app.outline.len() < 3 {
         r.para("No room outline.", 9.0, GREY);
         return;
@@ -1327,10 +1327,13 @@ fn notes(r: &mut Report, reflected: (bool, bool), daylight: bool, sun: bool, doo
     }
     if doors {
         let s = "Rooms joined by a door or internal glazing are calculated together. Direct light from the luminaires of the \
-                 next room reaches a point when its line of sight passes through the opening; light reflected onto the \
-                 opening passes on as diffuse light, keeping its amount but not its direction (checked against one long \
-                 room cut in two: within 5 %, see VALIDATION.md, TC19). Wall and ceiling grids and glare count the next \
-                 room's light as reflected light only. Daylight does not pass between rooms.";
+                 next room reaches a point when its line of sight passes through the opening, and each point gets the light \
+                 reflected by the surfaces of the next room that it sees through the opening (checked against one long room \
+                 cut in two: within 1 %, see VALIDATION.md, TC19). Daylight passes the same way: the sky and the sun seen \
+                 through a window of the next room and the opening, and the daylight reflected there (TC23). Light crossing \
+                 two openings in a row reaches the third room only once reflected. Wall and ceiling grids and glare leave \
+                 out the direct light of the next room's luminaires through the opening. Hours of sun and the year count \
+                 only a room's own windows and rooflights.";
         r.para(s, 9.0, BLACK);
     }
     if reflected.1 {
@@ -1489,10 +1492,23 @@ mod tests {
         app.room.openings.push(crate::openings::OpeningItem::door(0, 1.0));
         app.recalculate_now();
         assert_eq!(app.unmatched_doors, vec![0]);
-        // Daylight ignores doors: no daylight results.
-        assert!(app.daylight.is_none());
+        // No windows on the floor: no daylight results.
+        assert!(app.daylight.is_none() && !app.daylight_in);
         let all = texts(&layout(&app, "Floor", "2026-12-20"));
         assert!(all.iter().any(|t| t.contains("calculated together")), "the report explains light between rooms");
+        // A window in room 1's far wall: daylight reaches room 2 through the door.
+        app.switch_room(0);
+        app.room.openings.push(crate::openings::OpeningItem::window(3, 1.0));
+        app.recalculate_now();
+        let own = app.daylight.as_ref().expect("room 1 has daylight").grid.stats.avg;
+        app.switch_room(1);
+        app.room.sun.enabled = true;
+        app.recalculate_now();
+        assert!(app.daylight_in);
+        let d = &app.daylight.as_ref().expect("daylight through the door").grid.stats;
+        assert!(d.avg > 0.0 && d.avg < own * 0.5, "room 2 {} vs room 1 {own}", d.avg);
+        assert!(d.max > 2.0 * d.min, "brightest by the door: {d:?}");
+        assert!(app.sun.as_ref().expect("sunlight through the door").grid.stats.avg > 0.0);
     }
 
     #[test]
