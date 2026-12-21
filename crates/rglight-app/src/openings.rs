@@ -2,7 +2,7 @@
 //! and the daylight checks of EN 17037.
 
 use crate::app::{num, pct};
-use calc::daylight::{DaylightSettings, DaylightSolution, Opening, Placement, Sky};
+use calc::daylight::{DaylightSettings, DaylightSolution, Opening, Placement, Shading, Sky};
 use calc::GridResult;
 use eframe::egui::{self, RichText};
 use glam::DVec2;
@@ -53,6 +53,17 @@ pub struct OpeningItem {
     /// to the outside: no daylight comes in; light passes to and from the room on the other
     /// side of the wall (taken from the same floor plan).
     pub internal: bool,
+    /// Window: an overhang above it, sticking out from the wall's outer face (m; 0 for
+    /// none), its height above the window head and how far it runs past each side (m).
+    pub overhang_depth: f64,
+    pub overhang_above: f64,
+    pub overhang_extend: f64,
+    /// Window: fins at both sides, sticking out from the outer face (m; 0 for none).
+    pub fin_depth: f64,
+    /// Blinds inside, operated against direct sun.
+    pub blinds: bool,
+    /// Share of the light on the window that passes the closed blinds, diffusely.
+    pub blind_transmittance: f64,
 }
 
 impl Default for OpeningItem {
@@ -83,6 +94,12 @@ impl OpeningItem {
             dirt_factor: 0.90,
             reveal: 0.2,
             internal: false,
+            overhang_depth: 0.0,
+            overhang_above: 0.0,
+            overhang_extend: 0.0,
+            fin_depth: 0.0,
+            blinds: false,
+            blind_transmittance: 0.2,
         }
     }
 
@@ -132,7 +149,74 @@ impl OpeningItem {
             glazed: self.glazed,
             depth: if internal { 0.0 } else { self.reveal.max(0.0) },
             internal,
+            shading: self.shading(),
         }
+    }
+
+    /// Shading and blinds for the calculation: fixed shading on windows to the outside only.
+    pub fn shading(&self) -> Shading {
+        if !self.lets_daylight_in() {
+            return Shading::default();
+        }
+        let blinds = self.blinds.then_some(self.blind_transmittance.clamp(0.0, 1.0));
+        match self.kind {
+            OpeningKind::Window => Shading {
+                overhang_depth: self.overhang_depth.max(0.0),
+                overhang_above: self.overhang_above.max(0.0),
+                overhang_extend: self.overhang_extend.max(0.0),
+                fin_depth: self.fin_depth.max(0.0),
+                blinds,
+            },
+            OpeningKind::Rooflight => Shading { blinds, ..Shading::default() },
+        }
+    }
+
+    /// A short description of the shading and blinds, for lists and the report.
+    pub fn shading_text(&self) -> String {
+        let s = self.shading();
+        let mut parts = Vec::new();
+        if s.overhang_depth > 0.0 {
+            parts.push(format!("overhang {:.2} m", s.overhang_depth));
+        }
+        if s.fin_depth > 0.0 {
+            parts.push(format!("fins {:.2} m", s.fin_depth));
+        }
+        if let Some(b) = s.blinds {
+            parts.push(format!("blinds {:.0} %", b * 100.0));
+        }
+        if parts.is_empty() { "none".into() } else { parts.join(", ") }
+    }
+
+    /// Overhang and fins of a window as rectangles (four corners each) outside its wall,
+    /// with the direction from them into the room.
+    pub fn shade_quads(&self, outline: &[DVec2]) -> Vec<([glam::DVec3; 4], DVec2)> {
+        let s = self.shading();
+        if self.kind != OpeningKind::Window || (s.overhang_depth <= 0.0 && s.fin_depth <= 0.0) {
+            return Vec::new();
+        }
+        let Some((a, b)) = self.wall_segment(outline) else { return Vec::new() };
+        let d = (b - a).normalize_or_zero();
+        // The outline runs anticlockwise, so the outside is on the right.
+        let out = DVec2::new(d.y, -d.x);
+        let face = out * self.reveal.max(0.0);
+        let (z0, z1) = (self.sill, self.sill + self.height);
+        let at = |p: DVec2, z: f64| p.extend(z);
+        let mut quads = Vec::new();
+        if s.overhang_depth > 0.0 {
+            let z = z1 + s.overhang_above;
+            let (p, q) = (a + face - d * s.overhang_extend, b + face + d * s.overhang_extend);
+            let o = out * s.overhang_depth;
+            quads.push(([at(p, z), at(q, z), at(q + o, z), at(p + o, z)], -out));
+        }
+        if s.fin_depth > 0.0 {
+            let top = if s.overhang_depth > 0.0 { z1 + s.overhang_above } else { z1 };
+            let o = out * s.fin_depth;
+            for e in [a, b] {
+                let p = e + face;
+                quads.push(([at(p, z0), at(p + o, z0), at(p + o, top), at(p, top)], -out));
+            }
+        }
+        quads
     }
 
     /// Ends of a window along its wall in plan, clamped to the wall.
@@ -387,6 +471,21 @@ pub fn openings_panel(
                 };
                 if item.lets_daylight_in() {
                     num(ui, reveal, &mut item.reveal, 0.0..=5.0);
+                    if item.kind == OpeningKind::Window {
+                        num(ui, "Overhang depth (m)", &mut item.overhang_depth, 0.0..=10.0);
+                        if item.overhang_depth > 0.0 {
+                            num(ui, "Overhang above head (m)", &mut item.overhang_above, 0.0..=10.0);
+                            num(ui, "Overhang past sides (m)", &mut item.overhang_extend, 0.0..=10.0);
+                        }
+                        num(ui, "Side fin depth (m)", &mut item.fin_depth, 0.0..=10.0);
+                    }
+                    ui.label("Blinds");
+                    ui.checkbox(&mut item.blinds, "Blinds inside")
+                        .on_hover_text("Closed against direct sun: in a year by the IES LM-83 rule, at one moment as chosen under Sunlight");
+                    ui.end_row();
+                    if item.blinds {
+                        pct(ui, "Light through closed blinds", &mut item.blind_transmittance);
+                    }
                 }
                 ui.label("Glazing");
                 ui.checkbox(&mut item.glazed, "Glazed").on_hover_text("Off: an open, unglazed opening");

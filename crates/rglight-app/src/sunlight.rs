@@ -104,6 +104,28 @@ pub struct SunInputs {
     /// Hourly weather for the year (daylight autonomy).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weather: Option<crate::year::WeatherFile>,
+    /// Blinds at the chosen moment.
+    pub blinds: BlindMode,
+}
+
+/// How the blinds are at the chosen moment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum BlindMode {
+    #[default]
+    Open,
+    Closed,
+    /// Closed by the IES LM-83 rule: while more than 2 % of the workplane gets over 1000 lx of direct sun.
+    Automatic,
+}
+
+impl BlindMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            BlindMode::Open => "Open",
+            BlindMode::Closed => "Closed",
+            BlindMode::Automatic => "Automatic",
+        }
+    }
 }
 
 impl Default for SunInputs {
@@ -123,6 +145,7 @@ impl Default for SunInputs {
             min_altitude_deg: 0.0,
             annual: Default::default(),
             weather: None,
+            blinds: BlindMode::Open,
         }
     }
 }
@@ -266,14 +289,16 @@ pub struct SunResults {
     pub sunlit: f64,
     pub max_sun: f64,
     pub position: SunPosition,
+    /// Openings (scene indices) with their blinds closed.
+    pub closed: Vec<usize>,
 }
 
 impl SunResults {
-    pub fn new(solution: Arc<MomentSolution>, grid: GridResult, sun_grid: &GridResult, position: SunPosition) -> Self {
+    pub fn new(solution: Arc<MomentSolution>, grid: GridResult, sun_grid: &GridResult, position: SunPosition, closed: Vec<usize>) -> Self {
         let v: Vec<f64> = sun_grid.values.iter().copied().filter(|x| x.is_finite()).collect();
         let sunlit = if v.is_empty() { 0.0 } else { v.iter().filter(|&&x| x > 1e-6).count() as f64 / v.len() as f64 };
         let max_sun = v.iter().copied().fold(0.0, f64::max);
-        Self { solution, grid, sunlit, max_sun, position }
+        Self { solution, grid, sunlit, max_sun, position, closed }
     }
 }
 
@@ -317,7 +342,7 @@ pub fn window_name(openings: &[crate::openings::OpeningItem], k: usize) -> Strin
 }
 
 /// The sun settings in the project panel.
-pub fn sun_panel(ui: &mut egui::Ui, s: &mut SunInputs) {
+pub fn sun_panel(ui: &mut egui::Ui, s: &mut SunInputs, has_blinds: bool) {
     ui.checkbox(&mut s.enabled, "Calculate sunlight");
     if !s.enabled {
         return;
@@ -409,6 +434,18 @@ pub fn sun_panel(ui: &mut egui::Ui, s: &mut SunInputs) {
             }
         });
         ui.end_row();
+        if has_blinds {
+            ui.label("Blinds");
+            ui.horizontal(|ui| {
+                for m in [BlindMode::Open, BlindMode::Closed, BlindMode::Automatic] {
+                    let r = ui.selectable_value(&mut s.blinds, m, m.name());
+                    if m == BlindMode::Automatic {
+                        r.on_hover_text("Closed while more than 2 % of the workplane gets over 1000 lx of direct sun (IES LM-83)");
+                    }
+                }
+            });
+            ui.end_row();
+        }
     });
     let p = s.position();
     let mut line = if p.altitude_deg > 0.0 {

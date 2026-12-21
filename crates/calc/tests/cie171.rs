@@ -400,6 +400,7 @@ fn roof_scene(transmittance: f64, glazed: bool) -> Scene {
         glazed,
         depth: 0.0,
         internal: false,
+        shading: Default::default(),
     });
     s
 }
@@ -413,6 +414,7 @@ fn facade_scene(transmittance: f64, glazed: bool) -> Scene {
         glazed,
         depth: 0.0,
         internal: false,
+        shading: Default::default(),
     });
     s
 }
@@ -824,6 +826,7 @@ fn tc16_sloped_ceilings() {
         glazed: false,
         depth: 0.0,
         internal: false,
+        shading: Default::default(),
     });
     let z = |y: f64| 2.5 + 0.375 * y;
     let (o, u, v) = (DVec3::new(2.0, 1.5, z(1.5)), DVec3::X * 2.0, DVec3::new(0.0, 1.0, 0.375));
@@ -1041,6 +1044,7 @@ fn tc19_light_between_rooms() {
         glazed: false,
         depth: 0.0,
         internal: true,
+        shading: Default::default(),
     };
     let mut t = Table::new("TC19 light between rooms");
     for rho in [0.2, 0.5, 0.8] {
@@ -1227,4 +1231,160 @@ fn tc20b_reflected_sun_by_patch_of_sky() {
     }
     let worst = t.finish();
     assert!(worst < 0.03, "worst error {:.3} %", worst * 100.0);
+}
+
+// ------------------------------------------------- 21. shading and blinds
+
+/// The façade room of TC9 (window x 1–3 m, sill 1.0 m, head 2.2 m, in the wall y = 0) with
+/// an overhang 0.8 m deep, 0.1 m above the head and running 0.3 m past each side, and fins
+/// 0.5 m deep at both sides of the window, rising to the overhang.
+fn shaded_scene(blinds: Option<f64>) -> Scene {
+    let mut s = facade_scene(1.0, false);
+    s.openings[0].shading = daylight::Shading { overhang_depth: 0.8, overhang_above: 0.1, overhang_extend: 0.3, fin_depth: 0.5, blinds };
+    s
+}
+
+/// Whether a ray leaving the window at `s` along `dir` meets the overhang or a fin of
+/// [`shaded_scene`], written out plane by plane.
+fn hits_shading(s: DVec3, dir: DVec3) -> bool {
+    // Overhang: z = 2.3, x 0.7–3.3, y −0.8–0.
+    if dir.z > 0.0 {
+        let t = (2.3 - s.z) / dir.z;
+        let q = s + dir * t;
+        if t > 0.0 && (0.7..=3.3).contains(&q.x) && (-0.8..=0.0).contains(&q.y) {
+            return true;
+        }
+    }
+    // Fins: x = 1 and x = 3, y −0.5–0, z 1.0–2.3.
+    for xf in [1.0, 3.0] {
+        if dir.x.abs() > 1e-12 {
+            let t = (xf - s.x) / dir.x;
+            let q = s + dir * t;
+            if t > 1e-12 && (-0.5..=0.0).contains(&q.y) && (1.0..=2.3).contains(&q.z) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Shading and blinds. Sky and ground through a window with an overhang and side fins,
+/// against brute force that follows each ray past the window to the shading. Sun on the
+/// floor: straight from the south the overhang alone cuts the patch to the rays that pass
+/// under its edge, sill to 2.3 m − 0.8 m·tan α, an area 2 m·(1.3 m − 0.8 m·tan α)/tan α;
+/// from the south-west the fins cut it too, against the floor brute-forced ray by ray.
+/// Light on the outside of an unshaded window: half the uniform sky and half the ground,
+/// E = (1 + ρ)·E/2 outdoors. Closed blinds: the window glows evenly, E = L·∫cos θ cos θw/d² dA.
+/// The year with blinds: one hour from daylight coefficients against the full calculation
+/// of that moment with the same blinds closed, and the LM-83 rule giving the same blinds.
+#[test]
+fn tc21_shading_and_blinds() {
+    use calc::annual::{self, HourSky};
+    let mut t = Table::new("TC21 shading and blinds");
+    let scene = shaded_scene(None);
+    let o = DVec3::new(1.0, 0.0, 1.0);
+    let (u, v) = (DVec3::new(0.0, 0.0, 1.2), DVec3::new(2.0, 0.0, 0.0));
+    for sky in [Sky::Uniform, Sky::CieOvercast] {
+        let d = Daylight::new(&scene, DaylightSettings { sky, ground_reflectance: 0.2 });
+        for (p, n, name) in [
+            (DVec3::new(2.0, 1.0, 0.8), DVec3::Z, "desk (2, 1)"),
+            (DVec3::new(1.0, 2.5, 0.8), DVec3::Z, "desk (1, 2.5)"),
+            (DVec3::new(2.0, 3.0, 1.2), -DVec3::Y, "facing the window (2, 3)"),
+            (DVec3::new(0.5, 1.0, 1.5), -DVec3::Y, "to one side (0.5, 1)"),
+        ] {
+            let k = 1000;
+            let da = u.cross(v).length() / (k * k) as f64;
+            let mut e = 0.0;
+            for i in 0..k {
+                for j in 0..k {
+                    let s = o + u * ((i as f64 + 0.5) / k as f64) + v * ((j as f64 + 0.5) / k as f64);
+                    let dv = s - p;
+                    let d2 = dv.length_squared();
+                    let dir = dv / d2.sqrt();
+                    let (cos_r, cos_w) = (dir.dot(n), dir.dot(-DVec3::Y));
+                    if cos_r > 0.0 && cos_w > 0.0 && !hits_shading(s, dir) {
+                        let l = if dir.z >= 0.0 { sky_luminance(sky, dir.z) } else { 0.2 * OUTDOOR / PI };
+                        e += l * cos_r * cos_w / d2 * da;
+                    }
+                }
+            }
+            t.add(format!("{sky:?}: {name}"), e, d.direct_at(p, n, None));
+        }
+    }
+    let d = Daylight::new(&scene, DaylightSettings::default());
+    for alt in [30.0, 40.0f64] {
+        let a = alt.to_radians();
+        let area = 2.0 * (1.3 - 0.8 * a.tan()).max(0.0) / a.tan();
+        t.add(format!("sun from the south at {alt}°: flux on the floor"), a.sin() * area, floor_integral(5.0, |p| d.sun_at(p, DVec3::Z, sun_vector(alt, 180.0), None)));
+    }
+    let s = sun_vector(35.0, 220.0);
+    let brute = floor_integral(5.0, |p| {
+        // Where the ray to the sun crosses the window's plane, then on past the shading.
+        if s.y >= 0.0 {
+            return 0.0;
+        }
+        let w = p + s * (-p.y / s.y);
+        let inside = (1.0..=3.0).contains(&w.x) && (1.0..=2.2).contains(&w.z);
+        if inside && !hits_shading(w, s) { s.z } else { 0.0 }
+    });
+    t.add("sun from the south-west at 35°: flux on the floor", brute, floor_integral(5.0, |p| d.sun_at(p, DVec3::Z, s, None)));
+
+    // Light on the outside of a window with no shading.
+    let plain = facade_scene(1.0, false);
+    let d = Daylight::new(&plain, DaylightSettings { sky: Sky::Uniform, ground_reflectance: 0.2 });
+    t.add("outside of the window: uniform sky and ground", 1.2 * OUTDOOR / 2.0, d.outside_on(0));
+    let s = sun_vector(30.0, 200.0);
+    t.add("outside of the window: sun at 30°, 20° off the normal", s.dot(-DVec3::Y), d.sun_outside_on(0, s));
+
+    // Closed blinds: the window glows evenly.
+    let mut d = Daylight::new(&shaded_scene(Some(0.3)), DaylightSettings::default());
+    let lum = 0.3 / PI * 5000.0;
+    d.set_closed(0, lum);
+    for (p, n) in [(DVec3::new(2.0, 1.0, 0.8), DVec3::Z), (DVec3::new(2.0, 3.0, 1.2), -DVec3::Y)] {
+        let k = 1000;
+        let da = u.cross(v).length() / (k * k) as f64;
+        let mut e = 0.0;
+        for i in 0..k {
+            for j in 0..k {
+                let s = o + u * ((i as f64 + 0.5) / k as f64) + v * ((j as f64 + 0.5) / k as f64);
+                let dv = s - p;
+                let d2 = dv.length_squared();
+                let dir = dv / d2.sqrt();
+                e += lum * dir.dot(n).max(0.0) * dir.dot(-DVec3::Y).max(0.0) / d2 * da;
+            }
+        }
+        t.add(format!("closed blinds glowing, point ({}, {}, {})", p.x, p.y, p.z), e, d.direct_at(p, n, None));
+        t.add(format!("closed blinds let no sun in, point ({}, {})", p.x, p.y), 0.0, d.sun_at(p, n, sun_vector(40.0, 180.0), None));
+    }
+
+    // The year with blinds: one hour against the moment's own calculation.
+    let mut scene = facade_scene(0.7, true);
+    scene.openings[0].shading.blinds = Some(0.25);
+    scene.openings.push(scene.openings[0]);
+    scene.openings[1].placement = Placement::Wall { wall: 1, start: 2.0, end: 3.5, bottom: 1.0, top: 2.2 };
+    let prepared = radiosity::prepare(&scene);
+    let plane: Vec<(DVec3, DVec3)> = (0..6).flat_map(|i| (0..5).map(move |j| (DVec3::new(0.5 + i as f64, 0.5 + j as f64, 0.8), DVec3::Z))).collect();
+    let sun = DVec3::new(0.3, -0.8, 0.5).normalize();
+    for (name, hour, sky) in [
+        ("sunny hour", HourSky { sun: Some(sun), direct_normal: 60000.0, diffuse_horizontal: 20000.0, sunshine: true }, Sky::Uniform),
+        ("overcast hour", HourSky { sun: Some(sun), direct_normal: 0.0, diffuse_horizontal: 15000.0, sunshine: false }, Sky::CieOvercast),
+    ] {
+        let model = annual::Model::new(&scene, &prepared, plane.clone(), false, &[hour], 0.2, 1e-7);
+        let moment = daylight::Moment { sun: hour.sun, direct_normal: hour.direct_normal, diffuse_horizontal: hour.diffuse_horizontal, sky, ground_reflectance: 0.2 };
+        let by_rule = daylight::moment_blinds(&scene, &prepared, moment, &plane);
+        let closed = model.blinds(plane.len(), &hour);
+        let ids = model.openings_with_blinds();
+        let model_closed: Vec<usize> = ids.iter().zip(&closed).filter(|(_, c)| **c).map(|(&s, _)| s).collect();
+        assert_eq!(by_rule, model_closed, "{name}: the same blinds close");
+        if name == "sunny hour" {
+            assert!(!by_rule.is_empty(), "the sun closes some blinds");
+        }
+        let full = daylight::solve_moment_with(&scene, &prepared, moment, &by_rule, 1e-7);
+        for i in [0, 7, 14, 29] {
+            let (p, n) = plane[i];
+            t.add(format!("{name}, blinds {by_rule:?}, point {}", i + 1), full.lux_at(p, n), model.lux(i, &hour, &closed).0);
+        }
+    }
+    let worst = t.finish();
+    assert!(worst < 0.01, "worst error {:.3} %", worst * 100.0);
 }

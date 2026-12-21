@@ -188,6 +188,7 @@ pub fn doors(members: &[Member]) -> Doors {
                 glazed: calc_o.glazed,
                 depth: 0.0,
                 internal: true,
+                shading: Default::default(),
             });
             out.links.push(link((j, index)));
         }

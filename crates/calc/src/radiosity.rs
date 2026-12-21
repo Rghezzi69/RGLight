@@ -874,6 +874,7 @@ mod tests {
             glazed: false,
             depth: 0.0,
             internal: false,
+            shading: Default::default(),
         };
         scene.openings = vec![
             wall(0, 1.0, 3.0, 1.0, 2.2),
@@ -888,6 +889,7 @@ mod tests {
                 glazed: false,
                 depth: 0.0,
                 internal: false,
+                shading: Default::default(),
             },
         ];
         let patches = scene.patches();

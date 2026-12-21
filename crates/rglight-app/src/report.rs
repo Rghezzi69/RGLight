@@ -629,16 +629,17 @@ fn project_data(r: &mut Report, app: &RGLightApp) {
                 } else {
                     "unglazed".into()
                 };
-                vec![cell(format!("{} {}", o.name, k + 1)), cell(place), cell(size), cell(reveal), cell(glazing)]
+                vec![cell(format!("{} {}", o.name, k + 1)), cell(place), cell(size), cell(reveal), cell(glazing), cell(o.shading_text())]
             })
             .collect();
         r.table(
             &[
                 col("Opening", 60.0, Align::Left),
-                col("Where", 125.0, Align::Left),
-                col("Size", 115.0, Align::Left),
-                col("Reveal", 50.0, Align::Left),
-                col("Glazing", 145.0, Align::Left),
+                col("Where", 95.0, Align::Left),
+                col("Size", 95.0, Align::Left),
+                col("Reveal", 40.0, Align::Left),
+                col("Glazing", 115.0, Align::Left),
+                col("Shading", 90.0, Align::Left),
             ],
             &rows,
         );
@@ -1009,7 +1010,7 @@ fn sun_results(r: &mut Report, app: &RGLightApp) {
     r.para(
         &format!(
             "{}, {} at {} ({}): {sun_text}. {} sky: direct normal {:.0} lx, diffuse horizontal {:.0} lx. North is {:.0}° clockwise \
-             from the top of the plan. Ground reflectance {:.0} %.",
+             from the top of the plan. Ground reflectance {:.0} %.{}",
             i.place_text(),
             i.date_text(),
             crate::sunlight::clock(i.hour),
@@ -1018,7 +1019,15 @@ fn sun_results(r: &mut Report, app: &RGLightApp) {
             dn,
             dh,
             i.north_deg,
-            app.room.daylight.ground_reflectance * 100.0
+            app.room.daylight.ground_reflectance * 100.0,
+            match i.blinds {
+                crate::sunlight::BlindMode::Open => String::new(),
+                mode => {
+                    let names: Vec<String> = s.closed.iter().map(|&k| crate::sunlight::window_name(&app.room.openings, k)).collect();
+                    let how = if mode == crate::sunlight::BlindMode::Automatic { " (IES LM-83 rule)" } else { "" };
+                    format!(" Blinds closed{how}: {}.", if names.is_empty() { "none".to_string() } else { names.join(", ") })
+                }
+            }
         ),
         8.5,
         GREY,
@@ -1087,12 +1096,26 @@ fn year_results(r: &mut Report, app: &RGLightApp) {
             9.0,
             BLACK,
         );
+        if !w.blinds_closed.is_empty() {
+            let rows: Vec<Vec<_>> = w
+                .blinds_closed
+                .iter()
+                .map(|&(k, h)| {
+                    let share = if w.occupied_hours > 0 { h as f64 / w.occupied_hours as f64 * 100.0 } else { 0.0 };
+                    vec![cell(crate::sunlight::window_name(&app.room.openings, k)), cell(format!("{h}")), cell(format!("{share:.0} %"))]
+                })
+                .collect();
+            r.table(&[col("Blinds closed (IES LM-83 rule)", 170.0, Align::Left), col("Occupied h", 70.0, Align::Right), col("of occupied", 70.0, Align::Right)], &rows);
+        }
     }
     let method = "Illuminance in each hour uses daylight coefficients: each point's light from a uniform sky (hours of sunshine) or a CIE \
                   overcast sky (other hours), from the ground, and from the sun, all with light reflected inside the room. Direct sun is found \
                   exactly for each hour; the sun's reflected light is interpolated from the sun on a grid over the sky every 10° of altitude and \
-                  15° of azimuth (TC20 in VALIDATION.md: within 1 % of the full calculation for an hour, 2 % for any moment). Blinds are not \
-                  modelled: LM-83 closes them in hours with too much sun, which lowers sDA. Sunlit faces of buildings outside are not included. \
+                  15° of azimuth (TC20 in VALIDATION.md: within 1 % of the full calculation for an hour, 2 % for any moment). Blinds, where a \
+                  window has them, close by the IES LM-83 rule: in an occupied hour in which more than 2 % of the workplane gets over 1000 lx of \
+                  direct sun, those that take the most of it out of the sun close until no more than 2 % does; closed, they pass their share \
+                  of the light on the window diffusely. Daylight autonomy and sDA count the blinds; ASE and the EN 17037 hourly method have them \
+                  open. Sunlit faces of buildings outside are not included. \
                   BRE 209 asks that a main window get 25 % of the year's probable sunlight hours, 5 % of them in winter.";
     r.para(method, 8.0, GREY);
 }
@@ -1337,7 +1360,8 @@ fn notes(r: &mut Report, reflected: (bool, bool), daylight: bool, sun: bool, doo
              outdoors under the same overcast sky, without sunlight. It adds light from the sky seen through the openings, \
              light from the ground outside (a diffuse plane lit by the sky), and light reflected inside the room.",
             "Light through a window with a reveal, or a rooflight with a well, has to pass both the inner and the outer face \
-             of the opening; the reveal itself does not reflect light. Buildings outside, when given, hide the sky and the sun; \
+             of the opening; the reveal itself does not reflect light. Overhangs and side fins block the sky, the ground and the \
+             sun without reflecting light. Buildings outside, when given, hide the sky and the sun; \
              their faces are diffuse, lit by the half of the sky and ground in front of them and by the sun, and do not \
              shade the ground or each other. Clear glass \
              transmits less at oblique angles (Fresnel equations); frame and dirt allowances multiply the transmittance.",
@@ -1354,8 +1378,8 @@ fn notes(r: &mut Report, reflected: (bool, bool), daylight: bool, sun: bool, doo
              chosen sky, with a uniform sky luminance for clear and partly cloudy skies and the CIE overcast distribution for \
              an overcast sky. Those model coefficients were entered by hand: check them before relying on absolute values.",
             "Direct sun reaches a point when the ray towards the sun leaves through an opening without crossing a wall, the \
-             ceiling or furniture. Window reveals and outside buildings block it; blinds and shading devices are not \
-             modelled, so real sun patches can be smaller. The ground outside is lit by the sun and the sky.",
+             ceiling or furniture. Window reveals, overhangs, fins and outside buildings block it, and so do closed \
+             blinds, which instead pass a share of the light on the window evenly. The ground outside is lit by the sun and the sky.",
         ] {
             r.para(s, 9.0, BLACK);
         }
@@ -1510,7 +1534,67 @@ mod tests {
     }
 
     #[test]
+    fn shading_and_blinds_cut_daylight_and_sun() {
+        use crate::sunlight::BlindMode;
+        let mut app = sample_app();
+        app.room.furniture.clear();
+        app.room.openings.push(crate::openings::OpeningItem::window(0, 1.0));
+        app.room.openings.push(crate::openings::OpeningItem::window(0, 4.0));
+        app.room.sun.enabled = true;
+        (app.room.sun.latitude, app.room.sun.longitude, app.room.sun.utc_offset) = (51.5, -0.1, 0.0);
+        (app.room.sun.month, app.room.sun.day, app.room.sun.hour) = (3, 21, 12.0);
+        app.recalculate_now();
+        let df = |app: &RGLightApp| app.daylight.as_ref().unwrap().grid.stats.avg;
+        let sunlit = |app: &RGLightApp| app.sun.as_ref().unwrap().sunlit;
+        let (df0, sun0) = (df(&app), sunlit(&app));
+        assert!(sun0 > 0.05, "the March noon sun reaches in: {sun0}");
+        // Overhangs and fins: less daylight and less sun.
+        for o in &mut app.room.openings {
+            (o.overhang_depth, o.overhang_extend, o.fin_depth) = (1.0, 0.3, 0.5);
+        }
+        assert_eq!(app.room.openings[0].shade_quads(&app.outline).len(), 3);
+        app.recalculate_now();
+        let (df1, sun1) = (df(&app), sunlit(&app));
+        assert!(df1 < 0.95 * df0 && sun1 < sun0, "daylight {df0} → {df1}, sun {sun0} → {sun1}");
+        // Blinds: closed by the LM-83 rule at this moment, the sun is kept out.
+        for o in &mut app.room.openings {
+            (o.overhang_depth, o.fin_depth, o.blinds) = (0.0, 0.0, true);
+        }
+        app.room.sun.blinds = BlindMode::Automatic;
+        app.recalculate_now();
+        let s = app.sun.as_ref().unwrap();
+        assert!(!s.closed.is_empty(), "the blinds close");
+        assert!(s.sunlit <= 0.02 + 1e-9, "at most 2 % in the sun: {}", s.sunlit);
+        assert!((df(&app) - df0).abs() < 1e-9, "the daylight factor is with blinds open");
+        app.room.sun.blinds = BlindMode::Open;
+        app.recalculate_now();
+        assert!(app.sun.as_ref().unwrap().closed.is_empty() && (sunlit(&app) - sun0).abs() < 1e-9);
+        // A year: the blinds close in sunny hours and daylight autonomy falls.
+        app.room.sun.weather = Some(crate::year::clear_weather(51.5, -0.1, 0.0));
+        app.calculate_year_now();
+        let y = app.year.as_ref().unwrap();
+        let w = y.weather.as_ref().unwrap();
+        assert_eq!(w.blinds_closed.len(), 2);
+        assert!(w.blinds_closed.iter().all(|&(_, h)| h > 100 && h < w.occupied_hours), "{:?}", w.blinds_closed);
+        let (sda_blinds, ase_blinds) = (y.sda.unwrap(), y.ase.unwrap());
+        app.room.sun.blinds = BlindMode::Automatic;
+        let all = texts(&layout(&app, "Blinds", "2026-12-21"));
+        for needle in ["Shading", "blinds 20 %", "Blinds closed (IES LM-83 rule)"] {
+            assert!(all.iter().any(|t| t.contains(needle)), "missing {needle}");
+        }
+        for o in &mut app.room.openings {
+            o.blinds = false;
+        }
+        app.calculate_year_now();
+        let y = app.year.as_ref().unwrap();
+        assert!(y.weather.as_ref().unwrap().blinds_closed.is_empty());
+        assert!(sda_blinds <= y.sda.unwrap(), "sDA with blinds {sda_blinds} vs without {}", y.sda.unwrap());
+        assert!((ase_blinds - y.ase.unwrap()).abs() < 1e-9, "ASE is with blinds open");
+    }
+
+    #[test]
     fn report_has_all_sections_and_writes_a_pdf() {
+
         let app = sample_app();
         assert!(app.result.is_some() && app.more.is_some());
         let r = layout(&app, "Test project", "2026-12-20");

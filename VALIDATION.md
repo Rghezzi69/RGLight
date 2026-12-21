@@ -51,6 +51,7 @@ illuminance 100 lx).
 | TC19 Light between rooms | Two 4 × 4 × 3 m rooms joined by a 1 × 2.1 m door, a point source in one: light leaving through the door equals light arriving in the next room (ρ 0.2, 0.5, 0.8). Then two halves of an 8 × 4 m room joined by an opening the size of the whole wall, against the room calculated in one piece, on a 0.5 m grid at the workplane in each half | Flux balance; the undivided room with 7200 patches | 64 + 64 | 0.27 % (flux), 0.00 % (direct light), 4.5 % (far half, ρ 0.5) | 5 % |
 | TC20 A year of daylight | Hours with the sun up over a year and in winter (21 Sep–21 Mar) at the equator and 50° N, counted every 20 min; a window facing east on the equator; one sunny hour (uniform sky, sun) and one overcast hour, built from daylight coefficients, at four points; daylight autonomy under an unchanging sky | Sum of each day's length 2·acos(−tan φ tan δ)/15°; half of the year's sun; the full calculation of that moment; 100 % exactly where DF × E reaches 300 lx | 14 | 0.96 % | 1 % |
 | TC20b Reflected sun from the sky grid | Every 10 minutes of 21 June at 50° N through a south window, the sun's reflected light interpolated from a grid on the sky (10° × 15°), against the full calculation of each moment | Full calculation | 297 | 2.0 % | 3 % |
+| TC21 Shading and blinds | Sky and ground through a window with an overhang and fins at four points, both skies; sun on the floor from the south (30°, 40°) and the south-west; light on the outer face of a window; a window with closed blinds glowing evenly; one sunny and one overcast hour of a year with blinds, against the full calculation of that moment with the same blinds closed by the LM-83 rule | Brute force tracing each ray past the shading; the sunlit area 2 m·(1.3 m − 0.8 m·tan α)/tan α; (1 + ρ)·E/2 and cos θ; L·∫cos θ cos θw/d² dA; the full calculation | 25 | 0.44 % | 1 % |
 
 ### Area sources: why it matters
 
@@ -75,8 +76,9 @@ distance, which keeps the error under 1 %.
   pass between rooms, and wall grids and glare count light from the next room as
   reflected light only.
 - **A year, in full**: the sky in each hour is uniform (sunny hours) or CIE overcast
-  (others), not the Perez all-weather sky; blinds are not modelled, so sDA is higher
-  than LM-83's with blinds; sunlit faces of buildings outside are left out of the year.
+  (others), not the Perez all-weather sky. Blinds close window by window by the LM-83
+  rule judged on the workplane, and pass light evenly when closed; they are not
+  modelled as slats. Overhangs, fins and reveals do not reflect light. Sunlit faces of buildings outside are left out of the year.
   EN 17037's daylight hours are taken as the hours with the sun above the horizon.
 - **CIE general skies other than overcast and uniform** (ISO 15469 types 2–15).
   For sunlight, a clear or partly cloudy sky's diffuse light is taken as

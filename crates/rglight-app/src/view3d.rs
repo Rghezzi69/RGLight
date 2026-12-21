@@ -511,6 +511,14 @@ fn build_mesh(app: &RGLightApp, sol: &RadiositySolution, view: &View3d, layer: L
             mesh.quad([t[0], t[1], t[2], t[3]], [top; 4], towards, true);
         }
     }
+    // Overhangs and fins outside the windows, grey like buildings.
+    let shade = Rgba::from_rgb(0.5, 0.5, 0.54);
+    for o in &app.room.openings {
+        for (q, towards) in o.shade_quads(&app.outline) {
+            // Never cut away: they stand outside, so they are seen from outside the room.
+            mesh.quad(q.map(|c| c.as_vec3()), [shade; 4], towards.as_vec2().extend(0.0), false);
+        }
+    }
     // The CAD floor plan as thin strips on the floor, out to twice the room's size around it.
     if view.show_underlay
         && let Some(u) = app.room.underlay.as_ref().filter(|u| u.show)

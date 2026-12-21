@@ -282,6 +282,12 @@ pub fn results_panel(ui: &mut egui::Ui, r: &YearResults, openings: &[crate::open
             row("sDA (300 lx, 50 % of hours)", format!("{:.0} % of the workplane", sda * 100.0));
             row("ASE (1000 lx, 250 h)", format!("{:.0} % of the workplane", ase * 100.0));
         }
+        if let Some(w) = &r.weather {
+            for &(k, h) in &w.blinds_closed {
+                let share = if w.occupied_hours > 0 { h as f64 / w.occupied_hours as f64 * 100.0 } else { 0.0 };
+                row(&format!("Blinds closed, {}", crate::sunlight::window_name(openings, k)), format!("{h} h ({share:.0} % of occupied hours)"));
+            }
+        }
     });
     if let (Some(sda), Some(ase)) = (r.sda, r.ase) {
         let level = if sda >= SDA_PREFERRED {

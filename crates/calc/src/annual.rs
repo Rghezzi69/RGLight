@@ -218,6 +218,57 @@ pub struct Coefficients {
     ground_reflectance: f64,
 }
 
+/// Daylight factor per lux outside at the points, then at the patches when asked.
+fn per_point(sol: &daylight::DaylightSolution, points: &[Point], prepared: &Prepared, include_patches: bool) -> Vec<f64> {
+    let mut v: Vec<f64> = points.par_iter().map(|&(p, n)| sol.df_at(p, n) / OUTDOOR).collect();
+    if include_patches {
+        v.extend((0..prepared.patches.len()).map(|k| sol.radiosity.illuminance(k) / OUTDOOR));
+    }
+    v
+}
+
+/// An opening with blinds: its light with them open, and with them closed.
+struct BlindWindow {
+    source: usize,
+    open: Coefficients,
+    /// Closed: illuminance at each point per lux on the outer face.
+    glow: Vec<f64>,
+    /// Illuminance on the outer face per lux of the sky's horizontal illuminance: uniform
+    /// and overcast skies, and per lux on the ground with reflectance 1.
+    out_uniform: f64,
+    out_overcast: f64,
+    out_ground: f64,
+    one: Daylight,
+}
+
+impl BlindWindow {
+    #[allow(clippy::too_many_arguments)]
+    fn new(all: &Daylight, source: usize, prepared: &Prepared, points: &[Point], include_patches: bool, skies: &[HourSky], ground_reflectance: f64, tolerance: f64) -> Self {
+        let one = all.only(&[source]);
+        let open = Coefficients::for_daylight(&one, prepared, points.to_vec(), include_patches, skies, ground_reflectance, tolerance);
+        let mut shut = one.clone();
+        shut.set_closed(source, one.closed_luminance(source) * OUTDOOR);
+        let glow = per_point(&daylight::solve_daylight(shut, prepared, tolerance), points, prepared, include_patches);
+        let outside = |sky: Sky, ground: f64| {
+            let mut d = one.clone();
+            d.settings = DaylightSettings { sky, ground_reflectance: ground };
+            d.outside_on(source) / OUTDOOR
+        };
+        let out_uniform = outside(Sky::Uniform, 0.0);
+        let out_overcast = outside(Sky::CieOvercast, 0.0);
+        let out_ground = (outside(Sky::Uniform, 1.0) - out_uniform).max(0.0);
+        Self { source, open, glow, out_uniform, out_overcast, out_ground, one }
+    }
+
+    /// Illuminance on the outer face (lx) in an hour.
+    fn outside(&self, sky: &HourSky, ground_reflectance: f64) -> f64 {
+        let k = if sky.sunshine { self.out_uniform } else { self.out_overcast };
+        let sun_on_ground = sky.sun.map_or(0.0, |s| sky.direct_normal * s.z.max(0.0));
+        let sun = sky.sun.filter(|_| sky.direct_normal > 0.0).map_or(0.0, |s| sky.direct_normal * self.one.sun_outside_on(self.source, s));
+        sky.diffuse_horizontal * k + ground_reflectance * (sky.diffuse_horizontal + sun_on_ground) * self.out_ground + sun
+    }
+}
+
 /// The four grid corners around the sun, with their weights.
 fn corners(sun: DVec3) -> [((i32, i32), f64); 4] {
     let a = sun.z.clamp(-1.0, 1.0).asin().to_degrees() / BIN_ALTITUDE_DEG;
@@ -241,20 +292,25 @@ impl Coefficients {
     /// grid points, in patch order); their inter-reflected light comes from the solution
     /// itself rather than gathered at a point.
     pub fn new(scene: &Scene, prepared: &Prepared, points: Vec<Point>, include_patches: bool, skies: &[HourSky], ground_reflectance: f64, tolerance: f64) -> Self {
+        let all = Daylight::new(scene, DaylightSettings { sky: Sky::Uniform, ground_reflectance: 0.0 });
+        Self::for_daylight(&all, prepared, points, include_patches, skies, ground_reflectance, tolerance)
+    }
+
+    /// The same for the openings of `base` only.
+    pub fn for_daylight(base: &Daylight, prepared: &Prepared, points: Vec<Point>, include_patches: bool, skies: &[HourSky], ground_reflectance: f64, tolerance: f64) -> Self {
         let n_points = points.len();
-        let per_point = |sol: &daylight::DaylightSolution| -> Vec<f64> {
-            let mut v: Vec<f64> = points.par_iter().map(|&(p, n)| sol.df_at(p, n) / OUTDOOR).collect();
-            if include_patches {
-                v.extend((0..prepared.patches.len()).map(|k| sol.radiosity.illuminance(k) / OUTDOOR));
-            }
-            v
+        let per_point = |sol: &daylight::DaylightSolution| per_point(sol, &points, prepared, include_patches);
+        let solve = |sky: Sky, ground: f64| {
+            let mut d = base.clone();
+            d.settings = DaylightSettings { sky, ground_reflectance: ground };
+            daylight::solve_daylight(d, prepared, tolerance)
         };
-        let solve = |sky: Sky, ground: f64| daylight::solve(scene, prepared, DaylightSettings { sky, ground_reflectance: ground }, tolerance);
         let uniform = per_point(&solve(Sky::Uniform, 0.0));
         let overcast = per_point(&solve(Sky::CieOvercast, 0.0));
         let with_ground = per_point(&solve(Sky::Uniform, 1.0));
         let ground = with_ground.iter().zip(&uniform).map(|(a, b)| (a - b).max(0.0)).collect();
-        let daylight = Daylight::new(scene, DaylightSettings { sky: Sky::Uniform, ground_reflectance: 0.0 });
+        let mut daylight = base.clone();
+        daylight.settings = DaylightSettings { sky: Sky::Uniform, ground_reflectance: 0.0 };
         let occluders = prepared.occluders().cloned();
         let occ = occluders.as_ref();
         // The grid corners around the sun's path, then the light reflected inside for each.
@@ -337,7 +393,64 @@ impl Coefficients {
     }
 }
 
+/// Daylight coefficients of a set of points for every opening, with blinds operated: the
+/// openings without blinds together, and each one with blinds on its own.
+pub struct Model {
+    coeffs: Coefficients,
+    windows: Vec<BlindWindow>,
+    ground_reflectance: f64,
+}
+
+impl Model {
+    pub fn new(scene: &Scene, prepared: &Prepared, points: Vec<Point>, include_patches: bool, skies: &[HourSky], ground_reflectance: f64, tolerance: f64) -> Self {
+        let all = Daylight::new(scene, DaylightSettings { sky: Sky::Uniform, ground_reflectance: 0.0 });
+        let blinds = all.with_blinds();
+        let others: Vec<usize> = (0..scene.openings.len()).filter(|s| !blinds.contains(s)).collect();
+        let coeffs = Coefficients::for_daylight(&all.only(&others), prepared, points.clone(), include_patches, skies, ground_reflectance, tolerance);
+        let windows = blinds.iter().map(|&s| BlindWindow::new(&all, s, prepared, &points, include_patches, skies, ground_reflectance, tolerance)).collect();
+        Self { coeffs, windows, ground_reflectance }
+    }
+
+    /// Openings with blinds (scene indices), in the order of [`Self::blinds`].
+    pub fn openings_with_blinds(&self) -> Vec<usize> {
+        self.windows.iter().map(|w| w.source).collect()
+    }
+
+    /// Which blinds the IES LM-83 rule closes in an hour, judged at the first `plane` points.
+    pub fn blinds(&self, plane: usize, sky: &HourSky) -> Vec<bool> {
+        if self.windows.is_empty() || sky.sun.is_none() || sky.direct_normal <= 0.0 {
+            return Vec::new();
+        }
+        let base: Vec<f64> = (0..plane).map(|i| self.coeffs.sun_at(i, sky)).collect();
+        let each: Vec<Vec<f64>> = self.windows.iter().map(|w| (0..plane).map(|i| w.open.sun_at(i, sky)).collect()).collect();
+        daylight::choose_closed(&base, &each)
+    }
+
+    /// Illuminance at point `i` (lx) in an hour with the blinds `closed` (by the order of
+    /// [`Self::openings_with_blinds`]; missing ones open), and the direct sun with all blinds open.
+    pub fn lux(&self, i: usize, sky: &HourSky, closed: &[bool]) -> (f64, f64) {
+        let outside: Vec<f64> = self.windows.iter().map(|w| w.outside(sky, self.ground_reflectance)).collect();
+        self.lux_with(i, sky, closed, &outside)
+    }
+
+    fn lux_with(&self, i: usize, sky: &HourSky, closed: &[bool], outside: &[f64]) -> (f64, f64) {
+        let (mut e, mut direct) = self.coeffs.lux(i, sky);
+        for (k, w) in self.windows.iter().enumerate() {
+            if closed.get(k) == Some(&true) {
+                e += outside[k] * w.glow[i];
+                direct += w.open.sun_at(i, sky);
+            } else {
+                let (a, b) = w.open.lux(i, sky);
+                e += a;
+                direct += b;
+            }
+        }
+        (e, direct)
+    }
+}
+
 /// The year at one point.
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PointYear {
     /// Hours of direct sun over the year (with a weather file: only when the sun shines).
@@ -376,6 +489,8 @@ pub struct WeatherYear {
     /// the minimum target illuminance are reached over 50 % and 95 % of the plane.
     pub en17037: [(f64, f64); 3],
     pub sun_bins: usize,
+    /// Occupied hours each opening with blinds has them closed (opening index, hours).
+    pub blinds_closed: Vec<(usize, usize)>,
 }
 
 /// Hours of sun at the points, from [`year_steps`].
@@ -430,7 +545,31 @@ pub fn compute(
                 mid >= settings.occupied.0 && mid < settings.occupied.1
             })
             .collect();
-        let coeffs = Coefficients::new(scene, prepared, points.clone(), include_patches, &skies, settings.ground_reflectance, tolerance);
+        let rho = settings.ground_reflectance;
+        let model = Model::new(scene, prepared, points.clone(), include_patches, &skies, rho, tolerance);
+        let plane = plane.min(points.len());
+        // In each occupied hour with sun, the blinds closed by the LM-83 rule on the plane,
+        // and the light on the outside of each window.
+        let closed: Vec<Vec<bool>> = skies
+            .par_iter()
+            .zip(&occupied)
+            .map(|(sky, &occ)| {
+                if occ { model.blinds(plane, sky) } else { Vec::new() }
+            })
+            .collect();
+        let outside: Vec<Vec<f64>> = skies
+            .par_iter()
+            .zip(&closed)
+            .map(|(sky, c)| if c.iter().any(|&x| x) { model.windows.iter().map(|w| w.outside(sky, rho)).collect() } else { Vec::new() })
+            .collect();
+        let blinds_closed = model.windows.iter().enumerate().map(|(k, w)| (w.source, closed.iter().filter(|c| c.get(k) == Some(&true)).count())).collect();
+        // Illuminance at point i in hour h (blinds as operated when `operated`), and the
+        // direct sun with all blinds open.
+        let lux = |i: usize, h: usize, operated: bool| -> (f64, f64) {
+            let none: &[bool] = &[];
+            model.lux_with(i, &skies[h], if operated { &closed[h] } else { none }, if operated { &outside[h] } else { &[] })
+        };
+        let coeffs = &model.coeffs;
         let n_occupied = occupied.iter().filter(|&&o| o).count();
         let daylight_hours: Vec<usize> = (0..skies.len()).filter(|&h| skies[h].sun.is_some()).collect();
         // Per point: autonomy and sun exposure over the occupied hours.
@@ -441,8 +580,8 @@ pub fn compute(
                     return (0.0, 0.0);
                 }
                 let (mut met, mut exposed) = (0usize, 0usize);
-                for (sky, _) in skies.iter().zip(&occupied).filter(|(_, o)| **o) {
-                    let (e, direct) = coeffs.lux(i, sky);
+                for h in (0..skies.len()).filter(|&h| occupied[h]) {
+                    let (e, direct) = lux(i, h, true);
                     met += usize::from(e >= settings.target);
                     exposed += usize::from(direct > 1000.0);
                 }
@@ -453,15 +592,14 @@ pub fn compute(
             r.autonomy = a;
             r.sun_exposure_hours = x;
         }
-        // EN 17037: in each daylight hour, the share of the plane reaching each level.
-        let plane = plane.min(points.len());
+        // EN 17037 (blinds open): in each daylight hour, the share of the plane reaching each level.
         let thresholds = [100.0, 300.0, 500.0, 750.0];
         let shares: Vec<[f64; 4]> = daylight_hours
             .par_iter()
             .map(|&h| {
                 let mut counts = [0usize; 4];
                 for i in 0..plane {
-                    let e = coeffs.lux(i, &skies[h]).0;
+                    let e = lux(i, h, false).0;
                     for (c, t) in counts.iter_mut().zip(thresholds) {
                         *c += usize::from(e >= t);
                     }
@@ -476,7 +614,7 @@ pub fn compute(
             let b = shares.iter().filter(|s| s[share_of(minimum)] >= 0.95).count() as f64 / n;
             (a, b)
         });
-        WeatherYear { occupied_hours: n_occupied, daylight_hours: daylight_hours.len(), en17037, sun_bins: coeffs.sun_bins() }
+        WeatherYear { occupied_hours: n_occupied, daylight_hours: daylight_hours.len(), en17037, sun_bins: coeffs.sun_bins() + model.windows.iter().map(|w| w.open.sun_bins()).sum::<usize>(), blinds_closed }
     });
     YearResult { points: result, sun_hours: sun_hours_total, winter_sun_hours: winter_total, weather: weather_year }
 }

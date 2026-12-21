@@ -270,7 +270,7 @@ pub struct RGLightApp {
     /// Inputs of the last daylight calculation.
     daylight_key: Option<(Scene, calc::daylight::DaylightSettings, [f64; 3])>,
     /// Inputs of the last sunlight calculation.
-    sun_key: Option<(Scene, calc::daylight::Moment, [f64; 3])>,
+    sun_key: Option<(Scene, calc::daylight::Moment, crate::sunlight::BlindMode, [f64; 3])>,
     /// Inputs of the last hours-of-sun calculation (the sun settings without the time and sky).
     sun_hours_key: Option<(Scene, crate::sunlight::SunInputs, [f64; 3])>,
     pub view3d: View3d,
@@ -1100,12 +1100,22 @@ impl RGLightApp {
         let moment = room.sun.moment(room.daylight.ground_reflectance);
         match &prepared {
             Some(prepared) if room.sun.enabled && room.daylight_openings() => {
-                let key = (scene.clone(), moment, [room.workplane, margin, spacing]);
+                let key = (scene.clone(), moment, room.sun.blinds, [room.workplane, margin, spacing]);
                 if self.sun.is_none() || self.sun_key.as_ref() != Some(&key) {
-                    let sol = Arc::new(calc::daylight::solve_moment(&scene, prepared, moment, 1e-4));
+                    let closed = match room.sun.blinds {
+                        crate::sunlight::BlindMode::Open => Vec::new(),
+                        crate::sunlight::BlindMode::Closed => calc::daylight::Daylight::new(&scene, Default::default()).with_blinds(),
+                        crate::sunlight::BlindMode::Automatic => {
+                            let g = &self.grid;
+                            let points: Vec<(glam::DVec3, glam::DVec3)> =
+                                (0..g.nv).flat_map(|j| (0..g.nu).map(move |i| (i, j))).filter(|&(i, j)| g.is_active(i, j)).map(|(i, j)| (g.point(i, j), g.normal)).collect();
+                            calc::daylight::moment_blinds(&scene, prepared, moment, &points)
+                        }
+                    };
+                    let sol = Arc::new(calc::daylight::solve_moment_with(&scene, prepared, moment, &closed, 1e-4));
                     let grid = calc::daylight::compute_moment_grid(&self.grid, &sol);
                     let sun_grid = calc::daylight::compute_sun_grid(&self.grid, &sol);
-                    self.sun = Some(crate::sunlight::SunResults::new(sol, grid, &sun_grid, room.sun.position()));
+                    self.sun = Some(crate::sunlight::SunResults::new(sol, grid, &sun_grid, room.sun.position(), closed));
                     self.sun_key = Some(key);
                 }
             }
@@ -1117,7 +1127,7 @@ impl RGLightApp {
         // Hours of sun over the day: independent of the time of day and the sky.
         match &prepared {
             Some(prepared) if room.sun.enabled && room.daylight_openings() => {
-                let day = crate::sunlight::SunInputs { hour: 0.0, sky: Default::default(), ..room.sun.clone() };
+                let day = crate::sunlight::SunInputs { hour: 0.0, sky: Default::default(), blinds: Default::default(), ..room.sun.clone() };
                 let key = (scene.clone(), day, [room.workplane, margin, spacing]);
                 if self.sun_hours.is_none() || self.sun_hours_key.as_ref() != Some(&key) {
                     let daylight = calc::daylight::Daylight::new(&scene, room.daylight.to_calc());
@@ -1742,7 +1752,7 @@ impl RGLightApp {
         if self.room.daylight_openings() {
             ui.add_space(6.0);
             ui.strong("Sunlight");
-            crate::sunlight::sun_panel(ui, &mut self.room.sun);
+            crate::sunlight::sun_panel(ui, &mut self.room.sun, self.room.openings.iter().any(|o| o.blinds && o.lets_daylight_in()));
             if let Some(s) = &self.sun {
                 let st = &s.grid.stats;
                 egui::Grid::new("sun_results").num_columns(2).striped(true).show(ui, |ui| {
@@ -1753,6 +1763,12 @@ impl RGLightApp {
                     ] {
                         ui.label(k);
                         ui.label(RichText::new(v).monospace());
+                        ui.end_row();
+                    }
+                    if self.room.sun.blinds != crate::sunlight::BlindMode::Open {
+                        ui.label("Blinds closed");
+                        let names: Vec<String> = s.closed.iter().map(|&k| crate::sunlight::window_name(&self.room.openings, k)).collect();
+                        ui.label(RichText::new(if names.is_empty() { "none".to_string() } else { names.join(", ") }).monospace());
                         ui.end_row();
                     }
                 });

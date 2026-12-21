@@ -4,6 +4,21 @@ Notable changes to RGLight, newest first. Dates are when the version was release
 
 ## [Unreleased]
 
+- Shading: an overhang above a window (depth, height above the head, how far it runs past the
+  sides) and fins at its sides. They block the sky, the ground and the sun, and show on the
+  plan, in 3D and in the report.
+- Blinds: a window or rooflight can have blinds, with the share of light they pass when
+  closed (20 % to start). Closed, they keep the sun out and pass that share of the light on
+  the window evenly. Under Sunlight the blinds can be open, closed or automatic: closed by
+  the IES LM-83 rule while more than 2 % of the workplane gets over 1000 lx of direct sun.
+  Over a year they close by the same rule hour by hour, so daylight autonomy and sDA count
+  them (ASE and the EN 17037 hourly method have them open); the hours each window's blinds
+  are closed are shown and reported.
+- Fixed: a building outside or a fin standing on a window's edge could be missed where it
+  hid only a thin strip of the window.
+- New accuracy case TC21 (shading and blinds).
+- Projects save as version 12.
+
 ## [0.3.0] - 2026-12-21
 
 New since 0.2.0: the sun over a day and over a year, and the whole floor with light between rooms.

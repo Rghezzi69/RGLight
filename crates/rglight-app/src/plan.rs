@@ -727,6 +727,17 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
                 for p in [p0, p1] {
                     painter.line_segment([p - across, p + across], Stroke::new(2.0, edge));
                 }
+                // Overhang (dashed, seen from above) and fins outside the wall.
+                for (q, _) in o.shade_quads(&app.outline) {
+                    let mut ring: Vec<Pos2> = q.iter().map(|c| to_screen(c.x, c.y)).collect();
+                    ring.dedup_by(|x, y| x.distance(*y) < 0.5);
+                    if ring.len() > 2 {
+                        ring.push(ring[0]);
+                        painter.add(Shape::dashed_line(&ring, Stroke::new(1.2, edge.gamma_multiply(0.8)), 4.0, 3.0));
+                    } else if ring.len() == 2 {
+                        painter.line_segment([ring[0], ring[1]], Stroke::new(2.0, edge.gamma_multiply(0.8)));
+                    }
+                }
             }
             OpeningKind::Rooflight => {
                 let Some(c) = o.to_calc().roof_corners() else { continue };

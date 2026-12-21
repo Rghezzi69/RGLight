@@ -36,6 +36,12 @@
 //! each piece sees one thing. The ground is lit by the whole sky (obstructions do
 //! not shade it), and obstructions do not reflect light onto each other.
 //!
+//! Fixed shading on a window (an overhang above it, fins at its sides) is black: it
+//! blocks the sky, the ground and the sun without reflecting. Blinds, when closed, block
+//! the sun and pass a share of the light falling on the outside of the window
+//! diffusely: the window then glows evenly with luminance τb·τ·E/π, E being the
+//! illuminance on its outer face from the sky, the ground, buildings outside and the sun.
+//!
 //! Skies: the CIE standard overcast sky, L(γ) = Lz (1 + 2 sin γ) / 3
 //! (CIE S 011 / ISO 15469 type 1), and the uniform sky (CIE type 0).
 //! Clear glass transmits less at oblique incidence; that is modelled by the
@@ -193,6 +199,22 @@ pub struct Opening {
     /// An opening into another room (a door or internal glazing): no daylight comes in
     /// through it; light passes between the rooms instead (see [`crate::floor`]).
     pub internal: bool,
+    pub shading: Shading,
+}
+
+/// Fixed shading on the outside of a window, and blinds inside any opening.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Shading {
+    /// Overhang above a window: how far it sticks out from the wall's outer face (m; 0 for
+    /// none), its height above the window head (m), and how far it runs past each side (m).
+    pub overhang_depth: f64,
+    pub overhang_above: f64,
+    pub overhang_extend: f64,
+    /// Fins at both sides of a window: how far they stick out from the outer face (m; 0 for none).
+    pub fin_depth: f64,
+    /// Blinds: the share of the light on the outside of the opening that passes, diffusely,
+    /// when they are closed (0–1). None: no blinds.
+    pub blinds: Option<f64>,
 }
 
 impl Opening {
@@ -270,6 +292,39 @@ struct Aperture {
     clip: Option<Vec<Vec<DVec2>>>,
     /// Index of the opening in the scene.
     source: usize,
+    /// Blinds: share passed when closed.
+    blinds: Option<f64>,
+    /// Closed blinds: the opening glows evenly with this luminance (sky units).
+    closed: Option<f64>,
+}
+
+/// A rectangle of fixed shading outside: origin + s·u + t·v, s and t in 0–1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shade {
+    pub origin: DVec3,
+    pub u: DVec3,
+    pub v: DVec3,
+}
+
+impl Shade {
+    /// Distance along the unit direction `d` from `p` to the rectangle, if the ray meets it.
+    pub fn hit(&self, p: DVec3, d: DVec3) -> Option<f64> {
+        let n = self.u.cross(self.v);
+        let dn = d.dot(n);
+        if dn.abs() < 1e-12 {
+            return None;
+        }
+        let t = (self.origin - p).dot(n) / dn;
+        if t <= 1e-9 {
+            return None;
+        }
+        let rel = p + d * t - self.origin;
+        let (uu, uv, vv) = (self.u.dot(self.u), self.u.dot(self.v), self.v.dot(self.v));
+        let (ru, rv) = (rel.dot(self.u), rel.dot(self.v));
+        let det = uu * vv - uv * uv;
+        let (s, w) = ((ru * vv - rv * uv) / det, (rv * uu - ru * uv) / det);
+        ((0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&w)).then_some(t)
+    }
 }
 
 impl Aperture {
@@ -308,6 +363,8 @@ pub struct Daylight {
     apertures: Vec<Aperture>,
     pub settings: DaylightSettings,
     obstructions: Vec<Obstruction>,
+    /// Fixed shading outside the windows.
+    pub shades: Vec<Shade>,
     /// The sun lighting the obstructions' faces: its direction and its direct normal
     /// illuminance in the same units as the sky (% of the sky's horizontal illuminance).
     pub sun_on_obstructions: Option<(DVec3, f64)>,
@@ -319,6 +376,7 @@ enum Seen {
     Sky,
     Ground,
     Obstruction(usize),
+    Shade,
 }
 
 /// Cells across an opening side per unit of (side length / distance).
@@ -332,17 +390,39 @@ impl Daylight {
         let ceiling = scene.ceiling();
         let pieces = geometry::convex_pieces(&outline);
         let mut apertures = Vec::new();
+        let mut shades = Vec::new();
         for (source, o) in scene.openings.iter().enumerate().filter(|(_, o)| !o.internal) {
             let t = o.transmittance.clamp(0.0, 1.0);
             let depth = o.depth.max(0.0);
             if let Some((k, s0, s1, z0, z1)) = scene.window_rect(o) {
                 let (a, b) = (outline[k], outline[(k + 1) % n]);
                 let dir = ((b - a) / a.distance(b)).extend(0.0);
+                let normal = DVec3::Z.cross(dir);
+                let origin = (a.extend(0.0)) + dir * s0 + DVec3::Z * z0;
+                // Shading on the outer face of the wall.
+                let out = -normal;
+                let face = origin + out * depth;
+                let sh = o.shading;
+                let above = sh.overhang_above.max(0.0);
+                if sh.overhang_depth > 0.0 {
+                    let ext = sh.overhang_extend.max(0.0);
+                    shades.push(Shade {
+                        origin: face - dir * ext + DVec3::Z * (z1 - z0 + above),
+                        u: dir * (s1 - s0 + 2.0 * ext),
+                        v: out * sh.overhang_depth,
+                    });
+                }
+                if sh.fin_depth > 0.0 {
+                    let h = z1 - z0 + if sh.overhang_depth > 0.0 { above } else { 0.0 };
+                    for s in [0.0, s1 - s0] {
+                        shades.push(Shade { origin: face + dir * s, u: DVec3::Z * h, v: out * sh.fin_depth });
+                    }
+                }
                 apertures.push(Aperture {
-                    origin: (a.extend(0.0)) + dir * s0 + DVec3::Z * z0,
+                    origin,
                     u: DVec3::Z * (z1 - z0),
                     v: dir * (s1 - s0),
-                    normal: DVec3::Z.cross(dir),
+                    normal,
                     transmittance: t,
                     glazed: o.glazed,
                     vertical: true,
@@ -350,6 +430,8 @@ impl Daylight {
                     plane: None,
                     clip: None,
                     source,
+                    blinds: o.shading.blinds.map(|b| b.clamp(0.0, 1.0)),
+                    closed: None,
                 });
             } else if let Some(c) = o.roof_corners() {
                 let inside = c.iter().all(|&p| geometry::contains(&outline, p) || geometry::distance_to_boundary(&outline, p) < 1e-9)
@@ -384,10 +466,12 @@ impl Daylight {
                     plane: Some(plane),
                     clip,
                     source,
+                    blinds: o.shading.blinds.map(|b| b.clamp(0.0, 1.0)),
+                    closed: None,
                 });
             }
         }
-        Self { apertures, settings, obstructions: scene.obstructions.clone(), sun_on_obstructions: None }
+        Self { apertures, settings, obstructions: scene.obstructions.clone(), shades, sun_on_obstructions: None }
     }
 
     /// The nearest obstruction a ray from `from` along the unit direction `d` meets.
@@ -401,7 +485,13 @@ impl Daylight {
 
     /// What a ray leaving the opening at `from` along the unit direction `d` sees, and its luminance.
     fn outside(&self, from: DVec3, d: DVec3) -> (Seen, f64) {
-        if let Some((k, t, n)) = self.first_obstruction(from, d) {
+        let obstruction = self.first_obstruction(from, d);
+        if let Some(t) = self.first_shade(from, d)
+            && obstruction.is_none_or(|(_, to, _)| t < to)
+        {
+            return (Seen::Shade, 0.0);
+        }
+        if let Some((k, t, n)) = obstruction {
             let o = &self.obstructions[k];
             let at = from + d * t;
             let e = if n.z > 0.5 {
@@ -416,6 +506,16 @@ impl Daylight {
             return (Seen::Obstruction(k), o.reflectance.clamp(0.0, 1.0) * (e + sun) / PI);
         }
         if d.z >= 0.0 { (Seen::Sky, self.settings.sky.luminance(d.z)) } else { (Seen::Ground, self.settings.ground_luminance()) }
+    }
+
+    /// Distance to the nearest shading a ray meets.
+    fn first_shade(&self, from: DVec3, d: DVec3) -> Option<f64> {
+        self.shades.iter().filter_map(|s| s.hit(from, d)).min_by(f64::total_cmp)
+    }
+
+    /// Whether anything outside (shading or a building) blocks the ray.
+    fn blocked_outside(&self, from: DVec3, d: DVec3) -> bool {
+        self.first_shade(from, d).is_some() || self.first_obstruction(from, d).is_some()
     }
 
     pub fn has_openings(&self) -> bool {
@@ -435,7 +535,8 @@ impl Daylight {
             return 0.0;
         }
         // The part seen through the outer face too: (s, t) ranges of the inner face.
-        let Some(((su0, su1), (tv0, tv1))) = a.visible(p) else { return 0.0 };
+        let seen = if a.closed.is_some() { Some(((0.0, 1.0), (0.0, 1.0))) } else { a.visible(p) };
+        let Some(((su0, su1), (tv0, tv1))) = seen else { return 0.0 };
         // Distance to the rectangle, for choosing the cell size.
         let (s, t) = a.param(p - a.origin);
         let (s, t) = (s.clamp(su0, su1), t.clamp(tv0, tv1));
@@ -484,7 +585,7 @@ impl Daylight {
     /// π · L · τ · F for one cell, F its configuration factor from the point. With
     /// obstructions outside, a cell whose corners see different things is split.
     fn cell(&self, a: &Aperture, p: DVec3, n: DVec3, poly: &[DVec3], ground: f64, occ: Option<&Occluders>) -> f64 {
-        if self.obstructions.is_empty() {
+        if (self.obstructions.is_empty() && self.shades.is_empty()) || a.closed.is_some() {
             return self.cell_once(a, p, n, poly, ground, occ);
         }
         self.cell_split(a, p, n, poly, ground, occ, 5)
@@ -495,7 +596,8 @@ impl Daylight {
         let centre = poly.iter().copied().sum::<DVec3>() / poly.len() as f64;
         let seen = |q: DVec3| self.outside(q, (q - p).normalize()).0;
         let first = seen(centre);
-        if depth == 0 || poly.iter().all(|&q| seen(q) == first) {
+        // Corners nudged just inside, so a fin standing on the window's edge counts there.
+        if depth == 0 || poly.iter().all(|&q| seen(q + (centre - q) * 1e-6) == first) {
             return self.cell_once(a, p, n, poly, ground, occ);
         }
         let mid = |x: DVec3, y: DVec3| (x + y) * 0.5;
@@ -524,8 +626,11 @@ impl Daylight {
         if occ.is_some_and(|o| o.blocked(p, centre + a.normal * 1e-6)) {
             return 0.0;
         }
+        if let Some(l) = a.closed {
+            return PI * l * f;
+        }
         let dir = (centre - p).normalize();
-        let lum = if self.obstructions.is_empty() {
+        let lum = if self.obstructions.is_empty() && self.shades.is_empty() {
             if dir.z >= 0.0 { self.settings.sky.luminance(dir.z) } else { ground }
         } else {
             self.outside(centre, dir).1
@@ -559,9 +664,158 @@ impl DaylightSolution {
     }
 }
 
-/// Solve the daylight in a prepared scene. Without openings every value is 0.
-pub fn solve(scene: &Scene, prepared: &Prepared, settings: DaylightSettings, tolerance: f64) -> DaylightSolution {
-    let daylight = Daylight::new(scene, settings);
+/// Glass transmittance for diffuse light relative to normal incidence: the angle factor
+/// averaged over a hemisphere, weighted by the cosine.
+pub fn diffuse_glazing_factor() -> f64 {
+    const N: usize = 400;
+    (0..N)
+        .map(|k| {
+            let c = (k as f64 + 0.5) / N as f64;
+            glazing_angle_factor(c) * 2.0 * c / N as f64
+        })
+        .sum()
+}
+
+/// Direct sunlight above which a point counts as in the sun for blinds (lx), and the share
+/// of points that may be (IES LM-83).
+pub const BLINDS_SUN_LUX: f64 = 1000.0;
+pub const BLINDS_SUN_SHARE: f64 = 0.02;
+
+/// Which blinds to close, the way IES LM-83 operates them: while more than 2 % of the
+/// points get over 1000 lx of direct sun, close the blinds that take the most points out of
+/// the sun. `base`: direct sun (lx) at each point through openings without blinds; `each`:
+/// through each opening with blinds.
+pub fn choose_closed(base: &[f64], each: &[Vec<f64>]) -> Vec<bool> {
+    let n = base.len();
+    let mut closed = vec![false; each.len()];
+    if n == 0 {
+        return closed;
+    }
+    let sunny = |cl: &[bool]| -> Vec<bool> {
+        (0..n)
+            .map(|p| base[p] + each.iter().zip(cl).filter(|(_, c)| !**c).map(|(e, _)| e[p]).sum::<f64>() > BLINDS_SUN_LUX)
+            .collect()
+    };
+    let limit = BLINDS_SUN_SHARE * n as f64;
+    loop {
+        let now = sunny(&closed);
+        let count = now.iter().filter(|&&s| s).count();
+        if count as f64 <= limit {
+            break;
+        }
+        let best = (0..each.len())
+            .filter(|&w| !closed[w])
+            .map(|w| {
+                let mut c = closed.clone();
+                c[w] = true;
+                (w, sunny(&c).iter().filter(|&&s| s).count())
+            })
+            .min_by_key(|x| x.1);
+        match best {
+            Some((w, c)) if c < count => closed[w] = true,
+            _ => {
+                // No one set of blinds helps on its own: close all that let sun onto those points.
+                for (w, e) in each.iter().enumerate() {
+                    if (0..n).any(|p| now[p] && e[p] > 0.0) {
+                        closed[w] = true;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    closed
+}
+
+impl Daylight {
+    /// Openings (scene indices) that have blinds.
+    pub fn with_blinds(&self) -> Vec<usize> {
+        self.apertures.iter().filter(|a| a.blinds.is_some()).map(|a| a.source).collect()
+    }
+
+    /// The same, with only the given openings.
+    pub fn only(&self, sources: &[usize]) -> Daylight {
+        let mut d = self.clone();
+        d.apertures.retain(|a| sources.contains(&a.source));
+        d
+    }
+
+    /// Points on the outer face of an opening, a little outside it, and its outward normal.
+    fn outer_points(a: &Aperture) -> (Vec<DVec3>, DVec3) {
+        let out = -a.normal;
+        let f = [1.0 / 6.0, 0.5, 5.0 / 6.0];
+        let pts = f
+            .iter()
+            .flat_map(|&s| f.iter().map(move |&t| a.origin + a.u * s + a.v * t + out * (a.depth + 1e-6)))
+            .collect();
+        (pts, out)
+    }
+
+    /// Diffuse illuminance on the outer face of opening `source` from the sky, the ground and
+    /// buildings outside (sky units, like [`Self::direct_at`]), with its shading.
+    pub fn outside_on(&self, source: usize) -> f64 {
+        const NA: usize = 12;
+        const NB: usize = 24;
+        let Some(a) = self.apertures.iter().find(|a| a.source == source) else { return 0.0 };
+        let (pts, out) = Self::outer_points(a);
+        let t1 = if out.z.abs() < 0.9 { DVec3::Z.cross(out).normalize() } else { DVec3::X.cross(out).normalize() };
+        let t2 = out.cross(t1);
+        let mut sum = 0.0;
+        for q in &pts {
+            for i in 0..NA {
+                for j in 0..NB {
+                    // Cosine-weighted directions over the half of the sphere in front.
+                    let (u1, u2) = ((i as f64 + 0.5) / NA as f64, (j as f64 + 0.5) / NB as f64);
+                    let (r, phi) = (u1.sqrt(), 2.0 * PI * u2);
+                    let d = (t1 * (r * phi.cos()) + t2 * (r * phi.sin()) + out * (1.0 - u1).sqrt()).normalize();
+                    sum += self.outside(*q, d).1;
+                }
+            }
+        }
+        PI * sum / (pts.len() * NA * NB) as f64
+    }
+
+    /// Direct sun on the outer face of opening `source` per lux of direct normal
+    /// illuminance, with its shading and buildings outside.
+    pub fn sun_outside_on(&self, source: usize, sun: DVec3) -> f64 {
+        let Some(a) = self.apertures.iter().find(|a| a.source == source) else { return 0.0 };
+        let (pts, out) = Self::outer_points(a);
+        let c = sun.dot(out);
+        if c <= 0.0 || sun.z <= 0.0 {
+            return 0.0;
+        }
+        c * pts.iter().filter(|&&q| !self.blocked_outside(q, sun)).count() as f64 / pts.len() as f64
+    }
+
+    /// Luminance of opening `source` with its blinds closed, per unit of illuminance on its
+    /// outer face: τb·τ·E/π with τ the glass's transmittance for diffuse light.
+    pub fn closed_luminance(&self, source: usize) -> f64 {
+        let Some(a) = self.apertures.iter().find(|a| a.source == source) else { return 0.0 };
+        let glass = if a.glazed { a.transmittance * diffuse_glazing_factor() } else { a.transmittance };
+        a.blinds.unwrap_or(0.0) * glass / PI
+    }
+
+    /// Close the blinds of opening `source`: it glows with `luminance` instead.
+    pub fn set_closed(&mut self, source: usize, luminance: f64) {
+        for a in self.apertures.iter_mut().filter(|a| a.source == source && a.blinds.is_some()) {
+            a.closed = Some(luminance);
+        }
+    }
+
+    /// The same, with the blinds of the given openings closed, lit by the sky and ground of
+    /// the settings and the sun in `sun_on_obstructions`.
+    pub fn with_closed(&self, closed: &[usize]) -> Daylight {
+        let mut d = self.clone();
+        for &s in closed {
+            let e = self.outside_on(s) + self.sun_on_obstructions.map_or(0.0, |(sun, edn)| edn * self.sun_outside_on(s, sun));
+            d.set_closed(s, self.closed_luminance(s) * e);
+        }
+        d
+    }
+}
+
+/// Solve the daylight of the given openings in a prepared scene.
+pub fn solve_daylight(daylight: Daylight, prepared: &Prepared, tolerance: f64) -> DaylightSolution {
     let occ = prepared.occluders();
     let direct: Vec<f64> = prepared
         .patches
@@ -573,6 +827,11 @@ pub fn solve(scene: &Scene, prepared: &Prepared, settings: DaylightSettings, tol
         })
         .collect();
     DaylightSolution { radiosity: prepared.solve(direct, tolerance), daylight }
+}
+
+/// Solve the daylight in a prepared scene. Without openings every value is 0.
+pub fn solve(scene: &Scene, prepared: &Prepared, settings: DaylightSettings, tolerance: f64) -> DaylightSolution {
+    solve_daylight(Daylight::new(scene, settings), prepared, tolerance)
 }
 
 /// Daylight factor (%) on every point of a grid.
@@ -616,6 +875,7 @@ impl Daylight {
         let through: f64 = self
             .apertures
             .iter()
+            .filter(|a| a.closed.is_none())
             .map(|a| {
                 // Cosine of the angle of incidence on the opening (the sun is outside).
                 let c = -sun.dot(a.normal);
@@ -643,8 +903,8 @@ impl Daylight {
                 if occluders.is_some_and(|o| o.blocked(point, hit + a.normal * 1e-6)) {
                     return 0.0;
                 }
-                // Buildings outside cast shadows.
-                if self.first_obstruction(hit, sun).is_some() {
+                // Buildings and shading outside cast shadows.
+                if self.blocked_outside(hit, sun) {
                     return 0.0;
                 }
                 if a.glazed { a.transmittance * glazing_angle_factor(c) } else { a.transmittance }
@@ -750,14 +1010,38 @@ impl MomentSolution {
     }
 }
 
-/// Solve the daylight at one moment in a prepared scene.
+/// Solve the daylight at one moment in a prepared scene, all blinds open.
 pub fn solve_moment(scene: &Scene, prepared: &Prepared, moment: Moment, tolerance: f64) -> MomentSolution {
+    solve_moment_with(scene, prepared, moment, &[], tolerance)
+}
+
+/// Blinds to close at one moment, by the IES LM-83 rule applied at `points`.
+pub fn moment_blinds(scene: &Scene, prepared: &Prepared, moment: Moment, points: &[(DVec3, DVec3)]) -> Vec<usize> {
+    let Some(sun) = moment.sun.filter(|_| moment.direct_normal > 0.0) else { return Vec::new() };
+    let all = Daylight::new(scene, DaylightSettings::default());
+    let blinds = all.with_blinds();
+    if blinds.is_empty() {
+        return Vec::new();
+    }
+    let occ = prepared.occluders();
+    let others: Vec<usize> = all.apertures.iter().map(|a| a.source).filter(|s| !blinds.contains(s)).collect();
+    let lux = |d: &Daylight| -> Vec<f64> { points.par_iter().map(|&(p, n)| moment.direct_normal * d.sun_at(p, n, sun, occ)).collect() };
+    let base = lux(&all.only(&others));
+    let each: Vec<Vec<f64>> = blinds.iter().map(|&s| lux(&all.only(&[s]))).collect();
+    choose_closed(&base, &each).iter().zip(&blinds).filter(|(c, _)| **c).map(|(_, &s)| s).collect()
+}
+
+/// Solve the daylight at one moment, with the blinds of the openings in `closed` closed.
+pub fn solve_moment_with(scene: &Scene, prepared: &Prepared, moment: Moment, closed: &[usize], tolerance: f64) -> MomentSolution {
     let mut daylight = Daylight::new(scene, moment.sky_settings());
     let occ = prepared.occluders();
     let scale = moment.diffuse_horizontal / OUTDOOR;
     let sun = moment.sun.filter(|_| moment.direct_normal > 0.0);
     if scale > 0.0 {
         daylight.sun_on_obstructions = sun.map(|s| (s, moment.direct_normal / scale));
+        if !closed.is_empty() {
+            daylight = daylight.with_closed(closed);
+        }
     }
     let direct: Vec<f64> = prepared
         .patches
@@ -797,6 +1081,7 @@ mod tests {
             glazed: false,
             depth: 0.0,
             internal: false,
+            shading: Default::default(),
         });
         // A long block south of the window; its face towards the room faces north (+y).
         let block = |y0: f64, y1: f64| Obstruction {
@@ -878,6 +1163,7 @@ mod tests {
             glazed: false,
             depth: 0.0,
             internal: false,
+            shading: Default::default(),
         });
         let d = Daylight::new(&scene, DaylightSettings::default());
         // Wall 0 is y = 0 and the window faces +y: a surface facing +y has its back to it.
