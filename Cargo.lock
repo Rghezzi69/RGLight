@@ -490,11 +490,11 @@ checksum = "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495"
 
 [[package]]
 name = "cad"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "calc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "glam",
  "photometry",
@@ -2360,7 +2360,7 @@ dependencies = [
 
 [[package]]
 name = "photometry"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -2668,7 +2668,7 @@ dependencies = [
 
 [[package]]
 name = "rglight-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cad",
  "calc",

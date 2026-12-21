@@ -4,6 +4,10 @@ Notable changes to RGLight, newest first. Dates are when the version was release
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-21
+
+New since 0.2.0: the sun over a day and over a year, and the whole floor with light between rooms.
+
 - Hours of sun: the hours of direct sun through the chosen day on the workplane, on every
   surface in 3D and at each window's EN 17037 reference point, with the EN 17037 exposure
   to sunlight check (minimum 1.5 h, medium 3 h, high 4 h) and a page in the report. Sun
