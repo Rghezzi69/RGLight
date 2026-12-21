@@ -144,13 +144,17 @@ pub enum Layer {
     Sunlight,
     /// Hours of direct sun over the chosen day (h).
     SunHours,
+    /// Daylight autonomy over a year (% of occupied hours).
+    Autonomy,
+    /// Hours of direct sun over a year (h).
+    SunYear,
 }
 
 impl Layer {
     pub fn unit(self) -> &'static str {
         match self {
-            Layer::DaylightFactor => "%",
-            Layer::SunHours => "h",
+            Layer::DaylightFactor | Layer::Autonomy => "%",
+            Layer::SunHours | Layer::SunYear => "h",
             _ => "lx",
         }
     }
@@ -235,6 +239,15 @@ pub struct RGLightApp {
     pub sun: Option<crate::sunlight::SunResults>,
     /// Hours of sun over the chosen day, with sunlight.
     pub sun_hours: Option<crate::sunlight::SunHours>,
+    /// Sun and daylight over a year, once asked for (it takes a few seconds), and the
+    /// calculation running in the background.
+    pub year: Option<crate::year::YearResults>,
+    pub year_job: Option<crate::year::YearJob>,
+    pub year_wanted: bool,
+    /// Inputs the year's results should have now (None when the room has no sunlight).
+    pub year_key: Option<crate::year::YearKey>,
+    /// For repainting when a background calculation ends.
+    egui_ctx: Option<egui::Context>,
     /// Electric light of the whole floor, when the room has doors to other rooms or the
     /// 3D view shows the whole floor.
     pub floor: Option<crate::floor::FloorResult>,
@@ -355,6 +368,11 @@ impl RGLightApp {
             daylight: None,
             sun: None,
             sun_hours: None,
+            year: None,
+            year_job: None,
+            year_wanted: false,
+            year_key: None,
+            egui_ctx: None,
             floor: None,
             floor_cache: Default::default(),
             unmatched_doors: Vec::new(),
@@ -821,6 +839,10 @@ impl RGLightApp {
                 self.import_dxf(&path);
                 continue;
             }
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("epw")) {
+                crate::year::import_weather(self, &path);
+                continue;
+            }
             match read_photometry(&path) {
                 Ok((p, text)) => {
                     let name = file_name(&path);
@@ -865,6 +887,9 @@ impl RGLightApp {
     /// Ask where to save, then write the PDF report.
     fn export_report(&mut self) {
         self.recalculate_now();
+        if self.year_wanted {
+            self.calculate_year_now();
+        }
         let name = self.project_name();
         let Some(mut path) = rfd::FileDialog::new()
             .set_title("Export PDF report")
@@ -897,6 +922,9 @@ impl RGLightApp {
         for k in 0..self.rooms.len() {
             self.swap_room(k);
             self.recalculate_now();
+            if self.year_wanted {
+                self.calculate_year_now();
+            }
             let room_name = self.rooms[k].name.clone();
             b.add_room(self, Some(&room_name));
         }
@@ -1102,6 +1130,33 @@ impl RGLightApp {
                 self.sun_hours_key = None;
             }
         }
+        // The year: in the background once asked for, again whenever its inputs change.
+        self.year_key = match &prepared {
+            Some(_) if room.sun.enabled && room.daylight_openings() => Some(crate::year::YearKey {
+                scene: scene.clone(),
+                site: calc::annual::Site { latitude: room.sun.latitude, longitude: room.sun.longitude, utc_offset: room.sun.utc_offset, north_deg: room.sun.north_deg },
+                min_altitude_deg: room.sun.min_altitude_deg,
+                inputs: room.sun.annual,
+                ground_reflectance: room.daylight.ground_reflectance,
+                weather: room.sun.weather.clone(),
+                grid: [room.workplane, margin, spacing],
+            }),
+            _ => None,
+        };
+        match (&prepared, &self.year_key) {
+            (Some(prepared), Some(key)) if self.year_wanted && !draft => {
+                let done = self.year.as_ref().is_some_and(|y| y.key == *key);
+                let running = self.year_job.as_ref().is_some_and(|j| j.key == *key);
+                if !done && !running {
+                    self.year_job = Some(crate::year::YearJob::start(key.clone(), prepared.clone(), self.grid.clone(), self.egui_ctx.clone()));
+                }
+            }
+            (_, None) => {
+                self.year = None;
+                self.year_job = None;
+            }
+            _ => {}
+        }
         if !only_time {
             self.floor = None;
         }
@@ -1212,12 +1267,52 @@ impl RGLightApp {
         Some((sol.sun_at(point, normal), sol.sky_at(point, normal), reflected))
     }
 
+    /// Take the year's results when the background calculation has finished; results for
+    /// inputs that have since changed are kept only until the new ones arrive.
+    pub fn poll_year(&mut self) {
+        if let Some(r) = self.year_job.as_ref().and_then(|j| j.take()) {
+            self.year_job = None;
+            self.year = Some(r);
+        }
+    }
+
+    /// The year's results match the room as it is now.
+    pub fn year_current(&self) -> bool {
+        self.year.as_ref().is_some_and(|y| Some(&y.key) == self.year_key.as_ref())
+    }
+
+    /// Calculate the year now, waiting for it (for reports and tests).
+    pub fn calculate_year_now(&mut self) {
+        self.year_wanted = true;
+        self.recalculate_now();
+        if self.year_current() {
+            return;
+        }
+        let (Some(key), Some((_, prepared))) = (self.year_key.clone(), self.prepared.clone()) else { return };
+        self.year_job = None;
+        self.year = Some(crate::year::compute(key, &prepared, &self.grid));
+    }
+
+    /// The workplane values of a layer.
+    pub fn layer_grid(&self, layer: Layer) -> Option<&calc::GridResult> {
+        match layer {
+            Layer::Electric => self.result.as_ref(),
+            Layer::DaylightFactor => self.daylight.as_ref().map(|d| &d.grid),
+            Layer::Sunlight => self.sun.as_ref().map(|s| &s.grid),
+            Layer::SunHours => self.sun_hours.as_ref().map(|s| &s.grid),
+            Layer::Autonomy => self.year.as_ref().and_then(|y| y.autonomy_grid.as_ref()),
+            Layer::SunYear => self.year.as_ref().map(|y| &y.sun_grid),
+        }
+    }
+
     /// The layer the views show: electric light when the chosen one has no results.
     pub fn shown_layer(&self) -> Layer {
         match self.layer {
             Layer::DaylightFactor if self.daylight.is_some() => Layer::DaylightFactor,
             Layer::Sunlight if self.sun.is_some() => Layer::Sunlight,
             Layer::SunHours if self.sun_hours.is_some() => Layer::SunHours,
+            Layer::Autonomy if self.year.as_ref().is_some_and(|y| y.autonomy_grid.is_some()) => Layer::Autonomy,
+            Layer::SunYear if self.year.is_some() => Layer::SunYear,
             _ => Layer::Electric,
         }
     }
@@ -1668,6 +1763,10 @@ impl RGLightApp {
             if self.room.sun.enabled {
                 self.sun_play_controls(ui);
             }
+            if self.room.sun.enabled && self.room.daylight_openings() {
+                ui.add_space(4.0);
+                crate::year::year_panel(ui, self);
+            }
             if let Some(h) = &self.sun_hours {
                 ui.add_space(4.0);
                 ui.label(RichText::new(format!("Hours of sun on {}", self.room.sun.date_text())).strong());
@@ -1784,6 +1883,10 @@ impl RGLightApp {
 impl eframe::App for RGLightApp {
     fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
+        if self.egui_ctx.is_none() {
+            self.egui_ctx = Some(ctx.clone());
+        }
+        self.poll_year();
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect()
         });
@@ -1832,6 +1935,12 @@ impl eframe::App for RGLightApp {
                     }
                     if self.sun_hours.is_some() {
                         ui.selectable_value(&mut self.layer, Layer::SunHours, "Hours of sun");
+                    }
+                    if self.year.is_some() {
+                        ui.selectable_value(&mut self.layer, Layer::SunYear, "Sun, year");
+                    }
+                    if self.year.as_ref().is_some_and(|y| y.autonomy_grid.is_some()) {
+                        ui.selectable_value(&mut self.layer, Layer::Autonomy, "Daylight autonomy");
                     }
                 }
             });

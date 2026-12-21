@@ -363,9 +363,10 @@ fn build_mesh(app: &RGLightApp, sol: &RadiositySolution, view: &View3d, layer: L
 
     // Maintained illuminance per patch, and per shared corner for smooth shading.
     let hours = app.sun_hours.as_ref().filter(|h| layer == Layer::SunHours && h.patches.len() == sol.patches.len());
-    let lux: Vec<f64> = match hours {
-        Some(h) => h.patches.clone(),
-        None => (0..sol.patches.len()).map(|k| sol.illuminance(k) * mf).collect(),
+    let lux: Vec<f64> = match (hours, year_patches(app, sol, layer)) {
+        (Some(h), _) => h.patches.clone(),
+        (None, Some(v)) => v.to_vec(),
+        (None, None) => (0..sol.patches.len()).map(|k| sol.illuminance(k) * mf).collect(),
     };
     let mut corners: HashMap<(usize, i64, i64, i64), (f64, u32)> = HashMap::new();
     for (p, &e) in sol.patches.iter().zip(&lux) {
@@ -782,6 +783,15 @@ pub fn view_3d(ui: &mut egui::Ui, app: &mut RGLightApp, frame: &eframe::Frame) {
             let e = hit.value.unwrap_or(0.0);
             resp.clone().on_hover_ui_at_pointer(|ui| {
                 ui.strong(&hit.what);
+                if layer == Layer::Autonomy {
+                    ui.label(RichText::new(format!("daylight autonomy {e:.0} %")).monospace().strong());
+                    ui.label(RichText::new("share of occupied hours with the target illuminance").weak().small());
+                    return;
+                }
+                if layer == Layer::SunYear {
+                    ui.label(RichText::new(format!("{e:.0} h of direct sun a year")).monospace().strong());
+                    return;
+                }
                 ui.label(RichText::new(format!("E = {e:.0} lx")).monospace().strong());
                 if let Some(rho) = hit.reflectance {
                     ui.label(format!("L = {:.1} cd/m² (ρ = {:.0} %)", rho * e / std::f64::consts::PI, rho * 100.0));
@@ -838,14 +848,20 @@ struct Hit {
     value: Option<f64>,
 }
 
+/// Per-patch values of a year layer, when they belong to the patches shown.
+fn year_patches<'a>(app: &'a RGLightApp, sol: &RadiositySolution, layer: Layer) -> Option<&'a [f64]> {
+    let y = app.year.as_ref()?;
+    let v = match layer {
+        Layer::Autonomy => &y.patch_autonomy,
+        Layer::SunYear => &y.patch_sun,
+        _ => return None,
+    };
+    (v.len() == sol.patches.len()).then_some(v.as_slice())
+}
+
 /// The workplane grid for the light being shown.
 fn shown_grid(app: &RGLightApp, layer: Layer) -> Option<&GridResult> {
-    match layer {
-        Layer::Electric => app.result.as_ref(),
-        Layer::DaylightFactor => app.daylight.as_ref().map(|d| &d.grid),
-        Layer::Sunlight => app.sun.as_ref().map(|s| &s.grid),
-        Layer::SunHours => app.sun_hours.as_ref().map(|s| &s.grid),
-    }
+    app.layer_grid(layer)
 }
 
 /// Nearest visible surface along a ray, using the same rule as the shader
@@ -857,7 +873,8 @@ fn pick(app: &RGLightApp, sol: &RadiositySolution, eye: DVec3, origin: DVec3, di
             best = Some((t, hit));
         }
     };
-    for p in &sol.patches {
+    let year = year_patches(app, sol, layer);
+    for (k, p) in sol.patches.iter().enumerate() {
         let denom = p.normal.dot(dir);
         if denom.abs() < 1e-12 {
             continue;
@@ -878,7 +895,8 @@ fn pick(app: &RGLightApp, sol: &RadiositySolution, eye: DVec3, origin: DVec3, di
         if inside {
             let what = app.surface_name(p.surface);
             let opening = matches!(p.surface, Surface::Opening(_));
-            consider(t, Hit { what, point: q, normal: p.normal, reflectance: Some(app.display_reflectance(p.surface)), opening, value: None });
+            let value = year.map(|v| v[k]);
+            consider(t, Hit { what, point: q, normal: p.normal, reflectance: Some(app.display_reflectance(p.surface)), opening, value });
         }
     }
     // The other rooms of the floor: their patch values.
@@ -926,7 +944,8 @@ fn pick(app: &RGLightApp, sol: &RadiositySolution, eye: DVec3, origin: DVec3, di
                 let (i, j) = ((fu * g.nu as f64) as usize, (fv * g.nv as f64) as usize);
                 if r.at(i, j).is_finite() {
                     let normal = if eye.z >= g.origin.z { DVec3::Z } else { -DVec3::Z };
-                    consider(t, Hit { what: "Workplane".into(), point: q, normal, reflectance: None, opening: false, value: None });
+                    let value = matches!(layer, Layer::Autonomy | Layer::SunYear).then(|| r.at(i, j));
+                    consider(t, Hit { what: "Workplane".into(), point: q, normal, reflectance: None, opening: false, value });
                 }
             }
         }

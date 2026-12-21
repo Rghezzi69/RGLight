@@ -22,7 +22,7 @@ const OLD_FORMAT_TAG: &str = "lightplan-project";
 /// 7: several rooms, each with its own luminaire groups.
 /// 8: sloped ceilings, window reveals, luminaires on the ceiling.
 /// 9: buildings outside (obstructions).
-const VERSION: u32 = 10;
+const VERSION: u32 = 11;
 
 #[derive(Serialize, Deserialize)]
 pub struct ProjectFile {
@@ -56,6 +56,9 @@ pub struct RoomFile {
     pub groups: Vec<LuminaireGroup>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_from: Option<usize>,
+    /// A weather file shared with an earlier room is written once, like the floor plan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weather_from: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -91,7 +94,13 @@ impl ProjectFile {
     pub fn new(rooms: Vec<RoomEntry>, active: usize, luminaires: Vec<EmbeddedPhotometry>) -> Self {
         let mut files: Vec<RoomFile> = Vec::with_capacity(rooms.len());
         for e in rooms {
-            let mut f = RoomFile { name: e.name, room: e.room, groups: e.groups, plan_from: None };
+            let mut f = RoomFile { name: e.name, room: e.room, groups: e.groups, plan_from: None, weather_from: None };
+            if let Some(w) = &f.room.sun.weather
+                && let Some(j) = files.iter().position(|g| g.weather_from.is_none() && g.room.sun.weather.as_ref() == Some(w))
+            {
+                f.room.sun.weather = None;
+                f.weather_from = Some(j);
+            }
             if let Some(u) = &mut f.room.underlay {
                 let shared = files.iter().position(|g| g.plan_from.is_none() && g.room.underlay.as_ref().is_some_and(|v| v.data == u.data));
                 if let Some(j) = shared {
@@ -124,6 +133,9 @@ impl ProjectFile {
                 && let Some(src) = out[j].room.underlay.as_ref()
             {
                 u.data = src.data.clone();
+            }
+            if let Some(j) = f.weather_from.filter(|&j| j < k) {
+                room.sun.weather = out[j].room.sun.weather.clone();
             }
             let name = if f.name.trim().is_empty() { format!("Room {}", k + 1) } else { f.name };
             out.push(RoomEntry { name, room, groups: f.groups });
@@ -161,7 +173,7 @@ impl ProjectFile {
         // Versions 1–6 hold one room.
         if project.rooms.is_empty() {
             let room = project.room.take().unwrap_or_default();
-            project.rooms.push(RoomFile { name: "Room 1".into(), room, groups: std::mem::take(&mut project.groups), plan_from: None });
+            project.rooms.push(RoomFile { name: "Room 1".into(), room, groups: std::mem::take(&mut project.groups), plan_from: None, weather_from: None });
             project.active = 0;
         }
         Ok(project)
@@ -223,14 +235,17 @@ mod tests {
         use crate::underlay::{PlanData, Shared, Underlay};
         let data = Shared(std::sync::Arc::new(PlanData { layers: vec!["A-WALL".into()], ..PlanData::default() }));
         let plan = |offset: [f64; 2]| Some(Underlay { file_name: "f.dxf".into(), data: data.clone(), offset, visible: vec![true], ..Underlay::default() });
+        let weather = crate::year::clear_weather(51.5, 0.0, 0.0);
+        let sun = crate::sunlight::SunInputs { weather: Some(weather.clone()), ..Default::default() };
         let rooms = vec![
-            RoomEntry { name: "Office 1".into(), room: Room { length: 5.0, underlay: plan([0.0, 0.0]), ..Room::default() }, groups: vec![LuminaireGroup::default()] },
-            RoomEntry { name: "Office 2".into(), room: Room { length: 7.0, underlay: plan([-6.0, 0.0]), ..Room::default() }, groups: Vec::new() },
+            RoomEntry { name: "Office 1".into(), room: Room { length: 5.0, underlay: plan([0.0, 0.0]), sun: sun.clone(), ..Room::default() }, groups: vec![LuminaireGroup::default()] },
+            RoomEntry { name: "Office 2".into(), room: Room { length: 7.0, underlay: plan([-6.0, 0.0]), sun, ..Room::default() }, groups: Vec::new() },
             RoomEntry { name: "Store".into(), room: Room { length: 3.0, ..Room::default() }, groups: Vec::new() },
         ];
         let project = ProjectFile::new(rooms.clone(), 1, Vec::new());
         let json = serde_json::to_string(&project).unwrap();
         assert_eq!(json.matches("A-WALL").count(), 1, "the drawing is written once");
+        assert_eq!(json.matches("Clear town").count(), 1, "the weather is written once");
         assert_eq!(project.rooms[1].plan_from, Some(0));
 
         let mut back = save_and_load(&project, "rooms");
@@ -244,6 +259,10 @@ mod tests {
         assert_eq!(u0.data, u1.data, "and shared again, not copied");
         assert_eq!(u1.offset, [-6.0, 0.0]);
         assert!(got[2].room.underlay.is_none());
+        let (w0, w1) = (got[0].room.sun.weather.as_ref().unwrap(), got[1].room.sun.weather.as_ref().unwrap());
+        assert!(std::sync::Arc::ptr_eq(&w0.weather, &w1.weather), "the weather is shared again");
+        assert_eq!(*w0, weather);
+        assert!(got[2].room.sun.weather.is_none());
     }
 
     #[test]

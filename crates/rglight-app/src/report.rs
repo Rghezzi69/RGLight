@@ -344,6 +344,13 @@ impl Builder {
             plan_page(r, app, Layer::SunHours);
             sun_hours_results(r, app);
         }
+        if app.year_current() {
+            if app.year.as_ref().is_some_and(|y| y.autonomy_grid.is_some()) {
+                plan_page(r, app, Layer::Autonomy);
+            }
+            plan_page(r, app, Layer::SunYear);
+            year_results(r, app);
+        }
         r.room = None;
         self.used.extend(app.groups.iter().filter(|g| g.enabled).filter_map(|g| g.luminaire));
         if app.room.interreflections {
@@ -397,6 +404,14 @@ fn room_part(app: &RGLightApp, name: Option<&str>) -> RoomPart {
     if let Some(h) = &app.sun_hours {
         let best = h.best_window().map_or(String::new(), |b| format!(", best window {b:.1} h"));
         rows.push(("Hours of sun", format!("{}: workplane average {:.1} h{best}", app.room.sun.date_text(), h.grid.stats.avg)));
+    }
+    if let Some(y) = app.year.as_ref().filter(|_| app.year_current()) {
+        let mut text = format!("workplane average {:.0} h of sun a year", y.sun_grid.stats.avg);
+        if let (Some(sda), Some(ase), Some(w)) = (y.sda, y.ase, &y.weather) {
+            let level = crate::year::en17037_level(w).unwrap_or("not met");
+            text = format!("sDA {:.0} %, ASE {:.0} %, EN 17037 hourly method {level}; {text}", sda * 100.0, ase * 100.0);
+        }
+        rows.push(("Over a year", text));
     }
     let checks = app.result.is_some().then(|| {
         let checks = standards::check(&crate::results::requirement(app), &crate::results::achieved(app));
@@ -714,13 +729,10 @@ fn plan_page(r: &mut Report, app: &RGLightApp, layer: Layer) {
         Layer::DaylightFactor => "Plan: daylight factor on the workplane",
         Layer::Sunlight => "Plan: sunlight on the workplane",
         Layer::SunHours => "Plan: hours of direct sun on the workplane",
+        Layer::Autonomy => "Plan: daylight autonomy on the workplane",
+        Layer::SunYear => "Plan: hours of direct sun over a year",
     });
-    let shown = match layer {
-        Layer::Electric => app.result.as_ref(),
-        Layer::DaylightFactor => app.daylight.as_ref().map(|d| &d.grid),
-        Layer::Sunlight => app.sun.as_ref().map(|s| &s.grid),
-        Layer::SunHours => app.sun_hours.as_ref().map(|s| &s.grid),
-    };
+    let shown = app.layer_grid(layer);
     let (unit, decimals) = (layer.unit(), layer.decimals());
     if app.outline.len() < 3 {
         r.para("No room outline.", 9.0, GREY);
@@ -1014,6 +1026,77 @@ fn sun_results(r: &mut Report, app: &RGLightApp) {
 }
 
 /// Hours of sun statistics and the EN 17037 exposure check, below the hours-of-sun plan.
+fn year_results(r: &mut Report, app: &RGLightApp) {
+    let Some(y) = &app.year else { return };
+    r.heading("Sun and daylight over a year");
+    let source = match &app.room.sun.weather {
+        Some(w) => format!("Weather: {}.", crate::year::weather_text(w)),
+        None => "No weather file: hours of sun follow the sun's path as if every day were clear.".to_string(),
+    };
+    r.para(&source, 9.0, BLACK);
+    let st = &y.sun_grid.stats;
+    let outdoor = if y.weather.is_some() { "Sunshine outdoors h" } else { "Sun up outdoors h" };
+    r.table(
+        &[col("Hours of direct sun", 150.0, Align::Left), col("Average h", 70.0, Align::Right), col("Minimum h", 70.0, Align::Right), col("Maximum h", 70.0, Align::Right), col(outdoor, 100.0, Align::Right)],
+        &[vec![
+            cell(format!("Workplane, {:.2} m", app.room.workplane)),
+            cell(format!("{:.0}", st.avg)),
+            cell(format!("{:.0}", st.min)),
+            cell(format!("{:.0}", st.max)),
+            cell(format!("{:.0} ({:.0} winter)", y.total, y.winter_total)),
+        ]],
+    );
+    if !y.windows.is_empty() {
+        let pct = |x: f64, t: f64| if t > 0.0 { format!("{:.0} %", x / t * 100.0) } else { "-".into() };
+        let rows: Vec<Vec<_>> = y
+            .windows
+            .iter()
+            .map(|&(k, h, w)| vec![cell(crate::sunlight::window_name(&app.room.openings, k)), cell(format!("{h:.0}")), cell(pct(h, y.total)), cell(format!("{w:.0}")), cell(pct(w, y.total))])
+            .collect();
+        r.table(
+            &[col("Window (reference point)", 170.0, Align::Left), col("Year h", 60.0, Align::Right), col("of the year", 70.0, Align::Right), col("Winter h", 60.0, Align::Right), col("of the year", 70.0, Align::Right)],
+            &rows,
+        );
+    }
+    if let (Some(a), Some(sda), Some(ase), Some(w)) = (&y.autonomy_grid, y.sda, y.ase, &y.weather) {
+        let t = app.room.sun.annual;
+        let rows = vec![
+            vec![cell(format!("Daylight autonomy ({:.0} lx), workplane average", t.target)), cell(format!("{:.0} %", a.stats.avg)), cell(String::new())],
+            vec![cell("sDA: workplane with daylight autonomy of 50 % or more".to_string()), cell(format!("{:.0} %", sda * 100.0)), cell("55 % accepted, 75 % preferred".to_string())],
+            vec![cell("ASE: workplane with over 1000 lx of sun for over 250 h".to_string()), cell(format!("{:.0} %", ase * 100.0)), cell("at most 10 %".to_string())],
+        ];
+        r.table(&[col("Climate-based daylight", 270.0, Align::Left), col("Result", 60.0, Align::Right), col("IES LM-83", 150.0, Align::Left)], &rows);
+        let rows: Vec<Vec<_>> = calc::annual::EN17037_LEVELS
+            .iter()
+            .zip(&w.en17037)
+            .map(|((name, tgt, min), (p, q))| {
+                let met = if *p >= 0.5 && *q >= 0.5 { "met" } else { "not met" };
+                vec![cell(name.to_string()), cell(format!("{tgt:.0} lx: {:.0} %", p * 100.0)), cell(format!("{min:.0} lx: {:.0} %", q * 100.0)), cell(met.to_string())]
+            })
+            .collect();
+        r.table(
+            &[col("EN 17037 level", 90.0, Align::Left), col("50 % of plane, hours", 120.0, Align::Right), col("95 % of plane, hours", 120.0, Align::Right), col("", 70.0, Align::Left)],
+            &rows,
+        );
+        r.para(
+            &format!(
+                "Occupied hours {:.0} to {:.0} h local standard time, every day ({} hours). EN 17037's hourly method counts the {} hours with the sun above \
+                 the horizon; each level needs its target over half of the workplane and its minimum over 95 % of it, both in at least half of those hours.",
+                t.occupied_from, t.occupied_to, w.occupied_hours, w.daylight_hours
+            ),
+            9.0,
+            BLACK,
+        );
+    }
+    let method = "Illuminance in each hour uses daylight coefficients: each point's light from a uniform sky (hours of sunshine) or a CIE \
+                  overcast sky (other hours), from the ground, and from the sun, all with light reflected inside the room. Direct sun is found \
+                  exactly for each hour; the sun's reflected light is interpolated from the sun on a grid over the sky every 10° of altitude and \
+                  15° of azimuth (TC20 in VALIDATION.md: within 1 % of the full calculation for an hour, 2 % for any moment). Blinds are not \
+                  modelled: LM-83 closes them in hours with too much sun, which lowers sDA. Sunlit faces of buildings outside are not included. \
+                  BRE 209 asks that a main window get 25 % of the year's probable sunlight hours, 5 % of them in winter.";
+    r.para(method, 8.0, GREY);
+}
+
 fn sun_hours_results(r: &mut Report, app: &RGLightApp) {
     let Some(h) = &app.sun_hours else { return };
     let i = &app.room.sun;
@@ -1382,6 +1465,48 @@ mod tests {
         assert!(app.daylight.is_none());
         let all = texts(&layout(&app, "Floor", "2026-12-20"));
         assert!(all.iter().any(|t| t.contains("calculated together")), "the report explains light between rooms");
+    }
+
+    #[test]
+    fn a_year_with_weather_gives_autonomy_and_a_report_section() {
+        let mut app = sample_app();
+        app.room.furniture.clear();
+        app.room.openings.push(crate::openings::OpeningItem::window(0, 1.0));
+        app.room.openings.push(crate::openings::OpeningItem::window(0, 4.0));
+        app.room.sun.enabled = true;
+        app.room.sun.place = "London".into();
+        (app.room.sun.latitude, app.room.sun.longitude, app.room.sun.utc_offset) = (51.5, -0.1, 0.0);
+        // Without weather: hours of sun only.
+        app.calculate_year_now();
+        let y = app.year.as_ref().expect("year");
+        assert!(y.autonomy_grid.is_none() && y.sda.is_none());
+        assert!(y.total > 4300.0 && y.total < 4500.0, "sun up {} h", y.total);
+        assert_eq!(y.windows.len(), 2);
+        assert!(y.patch_sun.len() > 100);
+        // With weather: daylight autonomy and the hourly EN 17037 method.
+        app.room.sun.weather = Some(crate::year::clear_weather(51.5, -0.1, 0.0));
+        assert!(!app.year_current() || app.year_key.as_ref().is_some_and(|k| k.weather.is_none()));
+        app.calculate_year_now();
+        assert!(app.year_current());
+        let y = app.year.as_ref().unwrap();
+        let (a, sda, ase) = (y.autonomy_grid.as_ref().unwrap(), y.sda.unwrap(), y.ase.unwrap());
+        assert!(a.stats.max <= 100.0 && a.stats.min >= 0.0 && a.stats.max > a.stats.min, "{:?}", a.stats);
+        assert!((0.0..=1.0).contains(&sda) && (0.0..=1.0).contains(&ase));
+        let w = y.weather.as_ref().unwrap();
+        assert_eq!(w.occupied_hours, 3650);
+        assert!(w.daylight_hours > 4300 && w.daylight_hours < 4500);
+        // Near the windows gets much more daylight than the far side (winter mornings are dark).
+        assert!(a.stats.max > 80.0 && a.stats.min < 0.3 * a.stats.max, "{:?}", a.stats);
+        app.layer = Layer::Autonomy;
+        assert_eq!(app.shown_layer(), Layer::Autonomy);
+        let all = texts(&layout(&app, "Year", "2026-12-21"));
+        for needle in ["Sun and daylight over a year", "Plan: daylight autonomy on the workplane", "Plan: hours of direct sun over a year", "EN 17037 level", "Over a year"] {
+            assert!(all.iter().any(|t| t.contains(needle)), "missing {needle}");
+        }
+        // A change to the room: the results are for earlier settings until calculated again.
+        app.room.openings.pop();
+        app.recalculate_now();
+        assert!(!app.year_current());
     }
 
     #[test]

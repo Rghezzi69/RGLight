@@ -24,7 +24,19 @@ Notable changes to RGLight, newest first. Dates are when the version was release
 - Doors are drawn brown on the plan and in 3D (green-grey when glazed).
 - The report explains how light between rooms is calculated.
 - New accuracy case TC19 (light between rooms).
-- Projects save as version 10.
+- Sun and daylight over a year ("Over a year" under Sunlight, "Calculate the year"):
+  hours of direct sun over the year and in winter on the workplane, every surface and each
+  window. With an hourly weather file (EnergyPlus EPW, free for most cities), the
+  illuminance in every hour: daylight autonomy, IES LM-83 sDA300/50% and ASE1000,250, the
+  EN 17037 hourly method, and the BRE 209 annual and winter sunlight hours of the best
+  window. Occupied hours and the target illuminance can be set. Runs in the background
+  (about 1–2 s for an office) and updates by itself when the room changes. Plan, 3D, hover
+  values and the report show the results. Weather files can also be dropped on the window.
+- Direct sun on the room surfaces is now averaged over each patch, so sunlight and its
+  reflected light change smoothly as the sun moves.
+- Fixed: on a sunny moment, light from the sunlit ground could be capped too low.
+- New accuracy cases TC20 (a year of daylight) and TC20b (reflected sun from the sky grid).
+- Projects save as version 11 (version 10 for doors).
 
 ## [0.2.0] - 2026-12-20
 

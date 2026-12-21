@@ -1,7 +1,7 @@
 //! Plan view: room outline, false-colour illuminance grid, furniture (drag to
 //! move) and luminaire markers.
 
-use crate::app::{bounds, DragTarget, Layer, RGLightApp, PlanTool};
+use crate::app::{bounds, DragTarget, RGLightApp, PlanTool};
 use crate::areas::{AreaKind, CalcArea, Plane};
 use crate::groups::{Arrangement, LuminaireGroup};
 use crate::openings::{OpeningItem, OpeningKind};
@@ -129,12 +129,7 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
 
     // Electric light (lx), daylight factor (%) or sunlight (lx).
     let layer = app.shown_layer();
-    let shown = match layer {
-        Layer::Electric => app.result.as_ref(),
-        Layer::DaylightFactor => app.daylight.as_ref().map(|d| &d.grid),
-        Layer::Sunlight => app.sun.as_ref().map(|s| &s.grid),
-        Layer::SunHours => app.sun_hours.as_ref().map(|s| &s.grid),
-    };
+    let shown = app.layer_grid(layer);
     let (unit, decimals) = (layer.unit(), layer.decimals());
     let max_lux = shown.map_or(0.0, |r| r.stats.max).max(1e-9);
     let has_shown = shown.is_some();
@@ -683,6 +678,22 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
                 {
                     let shade = if s > 0.0 { format!("{s:.0} lx direct sun") } else { "in shade".into() };
                     ui.label(format!("sunlight {:.0} lx ({shade})", s + d + r));
+                }
+                // The year at the nearest grid point.
+                let layer = app.shown_layer();
+                if inside.is_none()
+                    && matches!(layer, crate::app::Layer::Autonomy | crate::app::Layer::SunYear)
+                    && let Some(r) = app.layer_grid(layer)
+                {
+                    let g = &app.grid;
+                    let (fu, fv) = ((w.x - g.origin.x) / g.u.x, (w.y - g.origin.y) / g.v.y);
+                    if (0.0..1.0).contains(&fu) && (0.0..1.0).contains(&fv) {
+                        let v = r.at((fu * g.nu as f64) as usize, (fv * g.nv as f64) as usize);
+                        if v.is_finite() {
+                            let text = if layer == crate::app::Layer::Autonomy { format!("daylight autonomy {v:.0} %") } else { format!("{v:.0} h of direct sun a year") };
+                            ui.label(egui::RichText::new(text).strong());
+                        }
+                    }
                 }
                 if hovered_item.is_some() {
                     ui.label(egui::RichText::new("drag to move · click to edit").weak().small());

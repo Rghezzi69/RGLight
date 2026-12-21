@@ -1092,3 +1092,139 @@ fn tc19_light_between_rooms() {
     let worst = t.finish();
     assert!(worst < 0.05, "worst error {:.2} %", worst * 100.0);
 }
+
+// ------------------------------------------------- 20. a year of daylight
+
+/// A year of daylight. Hours of sun: the hours the sun is up over a year, against the sum of
+/// each day's length 2·acos(−tan φ tan δ)/15° (TC18), at the equator and at 50° N, and the
+/// winter half of the year (21 September to 21 March); a window facing east on the equator
+/// sees the sun every morning, for half of the year's daylight. One hour of the year, built
+/// from daylight coefficients (sky, ground and the sun's patch of sky, each solved once), must
+/// equal the full calculation of that moment, for a sunny hour (uniform sky) and an overcast
+/// one. Daylight autonomy under a sky that never changes is 100 % exactly where the daylight
+/// factor times the sky's illuminance reaches the target, and 0 elsewhere.
+#[test]
+fn tc20_a_year_of_daylight() {
+    use calc::annual::{self, HourSky, Site, Weather, WeatherHour, YearSettings};
+    use calc::sun;
+    let mut t = Table::new("TC20 a year of daylight");
+    for lat in [0.0, 50.0] {
+        let site = Site { latitude: lat, longitude: 0.0, utc_offset: 0.0, north_deg: 0.0 };
+        let steps = annual::year_steps(&site, 0.0, None);
+        let (mut all, mut winter) = (0.0, 0.0);
+        let days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        for (m, &dd) in days.iter().enumerate() {
+            for d in 1..=dd {
+                let decl = sun::position(lat, 0.0, 2026, m as u32 + 1, d, 12.0).declination_deg.to_radians();
+                let length = 2.0 * (-f64::to_radians(lat).tan() * decl.tan()).acos().to_degrees() / 15.0;
+                all += length;
+                let doy = days[..m].iter().sum::<u32>() + d;
+                if doy >= 264 || doy <= 80 {
+                    winter += length;
+                }
+            }
+        }
+        t.add(format!("hours with the sun up in a year at {lat}°"), all, steps.iter().map(|s| s.1).sum::<f64>());
+        t.add(format!("of which in winter at {lat}°"), winter, steps.iter().filter(|s| s.3).map(|s| s.1).sum::<f64>());
+    }
+    // East window on the equator: the sun is east of the meridian every morning.
+    let scene = facade_scene(1.0, false);
+    let d = Daylight::new(&scene, DaylightSettings::default());
+    let (_, p, n) = d.window_reference_points()[0];
+    let site = Site { latitude: 0.0, longitude: 0.0, utc_offset: 0.0, north_deg: 90.0 };
+    let steps = annual::year_steps(&site, 0.0, None);
+    let up: f64 = steps.iter().map(|s| s.1).sum();
+    t.add("east window on the equator: half the year's sun", up / 2.0, annual::sun_hours(&d, None, &[(p, n)], &steps)[0].0);
+
+    // One hour from coefficients against the moment's own calculation.
+    let scene = facade_scene(0.7, true);
+    let prepared = radiosity::prepare(&scene);
+    let points: Vec<(DVec3, DVec3)> = vec![
+        (DVec3::new(2.0, 1.0, 0.8), DVec3::Z),
+        (DVec3::new(1.0, 2.5, 0.8), DVec3::Z),
+        (DVec3::new(3.0, 4.0, 0.8), DVec3::Z),
+        (DVec3::new(2.0, 3.0, 1.2), DVec3::new(0.0, -1.0, 0.0)),
+    ];
+    let sun = DVec3::new(0.3, -0.8, 0.5).normalize();
+    for (name, hour, sky) in [
+        ("sunny hour", HourSky { sun: Some(sun), direct_normal: 60000.0, diffuse_horizontal: 20000.0, sunshine: true }, Sky::Uniform),
+        ("overcast hour", HourSky { sun: Some(sun), direct_normal: 0.0, diffuse_horizontal: 15000.0, sunshine: false }, Sky::CieOvercast),
+    ] {
+        let coeffs = annual::Coefficients::new(&scene, &prepared, points.clone(), false, &[hour], 0.2, 1e-7);
+        let moment = daylight::Moment { sun: hour.sun, direct_normal: hour.direct_normal, diffuse_horizontal: hour.diffuse_horizontal, sky, ground_reflectance: 0.2 };
+        let full = daylight::solve_moment(&scene, &prepared, moment, 1e-7);
+        for (i, &(p, n)) in points.iter().enumerate() {
+            t.add(format!("{name}, point {}", i + 1), full.lux_at(p, n), coeffs.lux(i, &hour).0);
+        }
+    }
+
+    // Daylight autonomy under an unchanging overcast sky.
+    let e0 = 12000.0;
+    let hours: Vec<WeatherHour> = (0..8760u32)
+        .map(|k| {
+            let (doy, hour) = (k / 24, k % 24 + 1);
+            let days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+            let (mut m, mut d) = (0usize, doy);
+            while d >= days[m] {
+                d -= days[m];
+                m += 1;
+            }
+            WeatherHour { month: m as u32 + 1, day: d + 1, hour, direct_normal: 0.0, diffuse_horizontal: e0, sunshine: false }
+        })
+        .collect();
+    let weather = Weather { place: "test".into(), latitude: 0.0, longitude: 0.0, utc_offset: 0.0, hours, notes: vec![] };
+    let grid: Vec<(DVec3, DVec3)> = (0..8).flat_map(|i| (0..8).map(move |j| (DVec3::new(0.25 + 0.5 * i as f64, 0.25 + 0.6 * j as f64, 0.8), DVec3::Z))).collect();
+    let settings = YearSettings {
+        site: Site { latitude: 0.0, longitude: 0.0, utc_offset: 0.0, north_deg: 0.0 },
+        occupied: (8.0, 18.0),
+        target: 300.0,
+        ground_reflectance: 0.2,
+        min_altitude_deg: 0.0,
+    };
+    let year = annual::compute(&scene, &prepared, grid.clone(), grid.len(), false, &settings, Some(&weather), 1e-7);
+    let df = daylight::solve(&scene, &prepared, DaylightSettings { sky: Sky::CieOvercast, ground_reflectance: 0.2 }, 1e-7);
+    let (mut agree, mut counted, mut lit) = (0, 0, 0);
+    for (k, &(p, n)) in grid.iter().enumerate() {
+        let e = df.df_at(p, n) / 100.0 * e0;
+        if (e / 300.0 - 1.0).abs() < 0.01 {
+            continue;
+        }
+        counted += 1;
+        lit += usize::from(e >= 300.0);
+        agree += usize::from((year.points[k].autonomy == 1.0) == (e >= 300.0) && (year.points[k].autonomy == 0.0 || year.points[k].autonomy == 1.0));
+    }
+    assert!(lit > 0 && lit < counted, "the target splits the room: {lit} of {counted}");
+    t.add("daylight autonomy under a steady sky (points agreeing)", counted as f64, agree as f64);
+    assert_eq!(year.weather.as_ref().unwrap().occupied_hours, 3650);
+    let worst = t.finish();
+    assert!(worst < 0.01, "worst error {:.3} %", worst * 100.0);
+}
+
+/// The sun's light reflected inside the room is found for the sun at the middle of its
+/// 10° × 15° patch of sky; direct sun is exact. Every 10 minutes of 21 June at 50° N
+/// through a south window, against the full calculation of each moment.
+#[test]
+fn tc20b_reflected_sun_by_patch_of_sky() {
+    use calc::annual::{self, HourSky};
+    use calc::sun;
+    let mut t = Table::new("TC20 reflected sun by patch of sky");
+    let scene = facade_scene(0.7, true);
+    let prepared = radiosity::prepare(&scene);
+    let points: Vec<(DVec3, DVec3)> = vec![(DVec3::new(2.0, 1.0, 0.8), DVec3::Z), (DVec3::new(1.0, 2.5, 0.8), DVec3::Z), (DVec3::new(3.0, 4.0, 0.8), DVec3::Z)];
+    let skies: Vec<HourSky> = (0..144)
+        .filter_map(|k| {
+            let p = sun::position(50.0, 0.0, 2026, 6, 21, k as f64 / 6.0);
+            (p.altitude_deg > 0.0).then(|| HourSky { sun: Some(sun::direction(&p, 0.0)), direct_normal: 60000.0, diffuse_horizontal: 20000.0, sunshine: true })
+        })
+        .collect();
+    let coeffs = annual::Coefficients::new(&scene, &prepared, points.clone(), false, &skies, 0.2, 1e-7);
+    for (h, sky) in skies.iter().enumerate() {
+        let moment = daylight::Moment { sun: sky.sun, direct_normal: sky.direct_normal, diffuse_horizontal: sky.diffuse_horizontal, sky: Sky::Uniform, ground_reflectance: 0.2 };
+        let full = daylight::solve_moment(&scene, &prepared, moment, 1e-7);
+        for (i, &(p, n)) in points.iter().enumerate() {
+            t.add(format!("{:02}:{:02}, point {}", h / 6, h % 6 * 10, i + 1), full.lux_at(p, n), coeffs.lux(i, sky).0);
+        }
+    }
+    let worst = t.finish();
+    assert!(worst < 0.03, "worst error {:.3} %", worst * 100.0);
+}

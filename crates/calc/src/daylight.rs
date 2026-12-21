@@ -42,7 +42,7 @@
 //! Fresnel equations for one pane of refractive index 1.52.
 
 use crate::geometry;
-use crate::radiosity::{form_factor_point_to_polygon, Occluders, Prepared, RadiositySolution, Scene, Surface};
+use crate::radiosity::{form_factor_point_to_polygon, Occluders, Patch, Prepared, RadiositySolution, Scene, Surface};
 use crate::{CalcGrid, GridResult};
 use glam::{DVec2, DVec3};
 use rayon::prelude::*;
@@ -161,7 +161,9 @@ impl Default for DaylightSettings {
 impl DaylightSettings {
     /// Luminance of the ground outside: a diffuse plane under the unobstructed sky.
     pub fn ground_luminance(&self) -> f64 {
-        self.ground_reflectance.clamp(0.0, 1.0) * OUTDOOR / PI
+        // Not capped at 1: for a moment with sun, the reflectance is scaled up to carry the
+        // sunlit ground (see `Moment::sky_settings`).
+        self.ground_reflectance.max(0.0) * OUTDOOR / PI
     }
 }
 
@@ -653,6 +655,39 @@ impl Daylight {
 }
 
 impl Daylight {
+    /// Direct sunlight on a patch per lux of direct normal illuminance, averaged over 16
+    /// points in each triangle of it, so a patch partly in the sun gets its share and the
+    /// light it reflects changes smoothly as the sun moves.
+    pub fn sun_on_patch(&self, p: &Patch, sun: DVec3, occluders: Option<&Occluders>) -> f64 {
+        const N: f64 = 4.0;
+        if p.normal.dot(sun) <= 0.0 || sun.z <= 0.0 {
+            return 0.0;
+        }
+        let a = p.polygon[0] + p.normal * 1e-6;
+        let (mut sum, mut area) = (0.0, 0.0);
+        for k in 1..p.polygon.len().saturating_sub(1) {
+            let (b, c) = (p.polygon[k] + p.normal * 1e-6, p.polygon[k + 1] + p.normal * 1e-6);
+            let w = (b - a).cross(c - a).length();
+            if w <= 0.0 {
+                continue;
+            }
+            // Centroids of the 16 small triangles of a 4 × 4 subdivision.
+            let mut s = 0.0;
+            for i in 0..4 {
+                for j in 0..4 - i {
+                    let at = |u: f64, v: f64| self.sun_at(a + (b - a) * (u / N) + (c - a) * (v / N), p.normal, sun, occluders);
+                    s += at(i as f64 + 1.0 / 3.0, j as f64 + 1.0 / 3.0);
+                    if i + j < 3 {
+                        s += at(i as f64 + 2.0 / 3.0, j as f64 + 2.0 / 3.0);
+                    }
+                }
+            }
+            sum += w * s / 16.0;
+            area += w;
+        }
+        if area > 0.0 { sum / area } else { 0.0 }
+    }
+
     /// Hours of direct sun at `point` on a surface facing `normal`, over the steps of a
     /// day from [`crate::sun::day_steps`].
     pub fn sun_hours_at(&self, point: DVec3, normal: DVec3, steps: &[(DVec3, f64)], occluders: Option<&Occluders>) -> f64 {
@@ -732,7 +767,7 @@ pub fn solve_moment(scene: &Scene, prepared: &Prepared, moment: Moment, toleranc
             _ => {
                 let q = p.centre + p.normal * 1e-6;
                 let sky = if scale > 0.0 { scale * daylight.direct_at(q, p.normal, occ) } else { 0.0 };
-                sky + sun.map_or(0.0, |s| moment.direct_normal * daylight.sun_at(q, p.normal, s, occ))
+                sky + sun.map_or(0.0, |s| moment.direct_normal * daylight.sun_on_patch(p, s, occ))
             }
         })
         .collect();

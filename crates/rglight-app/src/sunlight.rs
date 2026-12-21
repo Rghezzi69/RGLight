@@ -99,6 +99,11 @@ pub struct SunInputs {
     /// Sun lower than this is not counted in the hours of sun (degrees). EN 17037 sets a
     /// minimum altitude that depends on the latitude.
     pub min_altitude_deg: f64,
+    /// Settings of the year's calculation.
+    pub annual: crate::year::YearInputs,
+    /// Hourly weather for the year (daylight autonomy).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weather: Option<crate::year::WeatherFile>,
 }
 
 impl Default for SunInputs {
@@ -116,6 +121,8 @@ impl Default for SunInputs {
             north_deg: 0.0,
             sky: SunSky::Clear,
             min_altitude_deg: 0.0,
+            annual: Default::default(),
+            weather: None,
         }
     }
 }
