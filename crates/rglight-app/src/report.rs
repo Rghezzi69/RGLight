@@ -848,6 +848,17 @@ fn plan_page(r: &mut Report, app: &RGLightApp, layer: Layer) {
                 r.rect(c.0 - 3.0, c.1 - 3.0, 6.0, 6.0, Some(green), None);
             }
         }
+        for (k, sign) in app.room.emergency.signs.iter().enumerate() {
+            if let Some((v, n)) = sign.place(&app.outline) {
+                let c = to(v.position.truncate());
+                let w = if v.both_sides { 2.0 } else { 7.0 };
+                let h = if v.both_sides { 7.0 } else { 2.0 };
+                let (w, h) = if n.x.abs() > n.y.abs() { (h, w) } else { (w, h) };
+                r.rect(c.0 - w / 2.0, c.1 - h / 2.0, w, h, Some(green), None);
+                let t = to(v.position.truncate() + n.truncate() * (9.0 / s as f64));
+                r.text(t.0 - 4.0, t.1 + 2.5, 6.5, &format!("S{}", k + 1), green);
+            }
+        }
     }
     for l in symbols {
         match crate::plan::symbol_outline(l, 2.5 / s as f64) {
@@ -1170,8 +1181,15 @@ fn emergency_results(r: &mut Report, app: &RGLightApp) {
              2 m wide, 0.5 m off each side when wider), the open area on the floor 0.5 m clear of the walls, and safety \
              equipment by the vertical illuminance at it. Glare is the largest intensity 60°–90° from the downward vertical, \
              against the EN 1838 limit for the mounting height; the limits above 3 m were taken from secondary sources. \
-             Not checked: the minimum duration, the time to reach full light, colour rendering, and the escape signs.",
-            app.room.emergency.maintenance_factor
+             An escape sign is taken to be recognised up to 200 times its pictogram height when lit from inside and 100 times \
+             when lit from outside, from eyes 1.6 m above the route's centre line, in front of a face and with no wall in between. \
+             A sign lit from outside needs an emergency luminaire within 2 m and at least 2 cd/m² on its green, taken as \
+             luminance factor {:.3} × lux ÷ π. The two-luminaire check (BS 5266-1) asks for at least two emergency luminaires, \
+             and some light left on every route and the open area with any one of them failed. \
+             Not checked: the minimum duration, the time to reach full light, colour rendering, the luminance of signs lit \
+             from inside (a property of the product), and whether the signs point the right way.",
+            app.room.emergency.maintenance_factor,
+            app.room.emergency.sign_green_factor
         ),
         8.5,
         GREY,
@@ -1669,6 +1687,48 @@ mod tests {
     }
 
     #[test]
+    fn escape_signs_and_one_luminaire_failing() {
+        use crate::emergency::{EmergencyMode, EscapeRoute, EscapeSign, SignLighting, SignMounting};
+        let mut app = sample_app();
+        let e = &mut app.room.emergency;
+        e.enabled = true;
+        e.open_area = false;
+        e.routes.push(EscapeRoute { points: vec![[0.5, 3.0], [7.5, 3.0]], ..Default::default() });
+        // On the first wall, facing the route: seen from all of it, 30 m.
+        e.signs.push(EscapeSign { offset: 4.0, ..Default::default() });
+        app.groups[0].emergency = EmergencyMode::Maintained;
+        app.groups[0].emergency_output = 0.1;
+        app.recalculate_now();
+        let r = app.emergency.as_ref().unwrap();
+        let c = r.checks.iter().find(|c| c.what.contains("an escape sign in view")).expect("sign check");
+        assert!(c.ok && c.value == "100 % of the route", "{c:?}");
+        // A tiny sign lit from outside, sticking out: seen from only part of the route, and
+        // its green checked against the light on its darker face.
+        let s = &mut app.room.emergency.signs[0];
+        (s.size, s.lighting, s.mounting) = (0.04, SignLighting::Outside, SignMounting::Projecting);
+        app.recalculate_now();
+        let r = app.emergency.as_ref().unwrap();
+        let c = r.checks.iter().find(|c| c.what.contains("an escape sign in view")).unwrap();
+        assert!(!c.ok, "{c:?}");
+        let seen = r.seen[0].iter().filter(|(_, v)| *v).count();
+        assert!(seen > 0 && seen < r.seen[0].len());
+        let (l, _) = r.signs[0].unwrap().outside.expect("lit from outside");
+        let (v, _) = app.room.emergency.signs[0].place(&app.outline).unwrap();
+        let ev = r.at(v.position + v.normal * 1e-4, v.normal).min(r.at(v.position - v.normal * 1e-4, -v.normal));
+        assert!((l - ev * 0.1 / std::f64::consts::PI).abs() < 1e-9);
+        assert!(r.checks.iter().any(|c| c.what.contains("lit from outside")));
+        // One luminaire failing leaves some light on the route.
+        let f = r.checks.iter().find(|c| c.what == "One luminaire failed").expect("failure check");
+        assert!(f.ok, "{f:?}");
+        // Saved with the project.
+        let json = serde_json::to_string(&app.room).unwrap();
+        assert!(json.contains("Projecting") && json.contains("sign_green_factor"));
+        let rep = layout(&app, "Test project", "2026-12-22");
+        let all: Vec<String> = rep.pages.iter().flatten().filter_map(|op| match op { Op::Text { text, .. } => Some(text.clone()), _ => None }).collect();
+        assert!(all.iter().any(|t| t == "S1"));
+    }
+
+    #[test]
     fn emergency_lighting_is_checked_and_reported() {
         use crate::emergency::{EmergencyMode, EscapeRoute, SafetyPoint};
         use glam::DVec3;
@@ -1682,8 +1742,9 @@ mod tests {
         app.groups[0].emergency_output = 0.1;
         app.recalculate_now();
         let e = app.emergency.as_ref().expect("emergency results");
-        // Open area, route, high-risk area, first aid point, glare.
-        assert_eq!(e.checks.len(), 5, "{:?}", e.checks);
+        // Open area, route, high-risk area, first aid point, two luminaires, one failed, glare.
+        assert_eq!(e.checks.len(), 7, "{:?}", e.checks);
+        assert!(e.checks.iter().any(|c| c.what.contains("BS 5266-1") && c.ok));
         assert_eq!(e.luminaires.len(), app.luminaires.len());
         // Direct light at 10 % output and the 0.8 emergency maintenance factor, with the same shadows.
         let sol = app.solution.as_ref().unwrap();

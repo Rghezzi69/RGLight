@@ -117,6 +117,100 @@ impl SafetyPoint {
     }
 }
 
+/// How an escape sign is lit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum SignLighting {
+    /// Lit from inside (a sign luminaire): seen from 200 times its pictogram height.
+    #[default]
+    Inside,
+    /// Lit by a luminaire near it: seen from 100 times its pictogram height.
+    Outside,
+}
+
+impl SignLighting {
+    pub const ALL: [SignLighting; 2] = [SignLighting::Inside, SignLighting::Outside];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SignLighting::Inside => "Lit from inside",
+            SignLighting::Outside => "Lit from outside",
+        }
+    }
+}
+
+/// How an escape sign is mounted on its wall.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum SignMounting {
+    /// Flat on the wall, facing into the room.
+    #[default]
+    Flat,
+    /// Sticking out from the wall, with a face on each side.
+    Projecting,
+}
+
+impl SignMounting {
+    pub const ALL: [SignMounting; 2] = [SignMounting::Flat, SignMounting::Projecting];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SignMounting::Flat => "Flat on the wall",
+            SignMounting::Projecting => "Sticking out, two faces",
+        }
+    }
+}
+
+/// An escape sign on a wall: the wall, how far along it (m), how high its middle is (m) and
+/// the height of its pictogram (m).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EscapeSign {
+    pub wall: usize,
+    pub offset: f64,
+    pub height: f64,
+    pub size: f64,
+    pub lighting: SignLighting,
+    pub mounting: SignMounting,
+}
+
+impl Default for EscapeSign {
+    fn default() -> Self {
+        Self { wall: 0, offset: 1.0, height: 2.2, size: 0.15, lighting: SignLighting::Inside, mounting: SignMounting::Flat }
+    }
+}
+
+/// How far a sign sticking out from a wall has its middle from the wall (m).
+pub const PROJECTING_DEPTH: f64 = 0.15;
+
+impl EscapeSign {
+    pub fn distance(&self) -> f64 {
+        em::viewing_distance(self.size, self.lighting == SignLighting::Inside)
+    }
+
+    /// The sign as seen from a route, and the wall's normal into the room.
+    pub fn place(&self, outline: &[DVec2]) -> Option<(em::SignView, DVec3)> {
+        let as_point = SafetyPoint { wall: self.wall, offset: self.offset, height: self.height, ..Default::default() };
+        let (p, n) = as_point.place(outline)?;
+        let view = match self.mounting {
+            SignMounting::Flat => em::SignView { position: p, normal: n, both_sides: false, distance: self.distance() },
+            SignMounting::Projecting => em::SignView {
+                position: p + n * PROJECTING_DEPTH,
+                normal: DVec3::new(n.y, -n.x, 0.0),
+                both_sides: true,
+                distance: self.distance(),
+            },
+        };
+        Some((view, n))
+    }
+}
+
+/// What an escape sign gets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SignResult {
+    /// For a sign lit from outside: the luminance of its green (cd/m², the darker face) and
+    /// the nearest emergency luminaire (m).
+    pub outside: Option<(f64, f64)>,
+}
+
 /// A room's emergency lighting inputs.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -129,11 +223,25 @@ pub struct EmergencyInputs {
     pub maintenance_factor: f64,
     pub routes: Vec<EscapeRoute>,
     pub points: Vec<SafetyPoint>,
+    pub signs: Vec<EscapeSign>,
+    /// Check that routes and the open area are lit by two or more luminaires (BS 5266-1).
+    pub two_luminaires: bool,
+    /// The luminance factor of the green of signs lit from outside.
+    pub sign_green_factor: f64,
 }
 
 impl Default for EmergencyInputs {
     fn default() -> Self {
-        Self { enabled: false, open_area: true, maintenance_factor: 0.8, routes: Vec::new(), points: Vec::new() }
+        Self {
+            enabled: false,
+            open_area: true,
+            maintenance_factor: 0.8,
+            routes: Vec::new(),
+            points: Vec::new(),
+            signs: Vec::new(),
+            two_luminaires: true,
+            sign_green_factor: 0.1,
+        }
     }
 }
 
@@ -172,6 +280,10 @@ pub struct EmergencyResults {
     pub routes: Vec<Option<Range>>,
     /// Vertical illuminance at each safety point and its nearest emergency luminaire (m).
     pub points: Vec<Option<(f64, f64)>>,
+    pub signs: Vec<Option<SignResult>>,
+    /// Points along each route's centre line, and whether a sign is seen from each; empty
+    /// when the room has no signs.
+    pub seen: Vec<Vec<(DVec2, bool)>>,
     pub checks: Vec<Check>,
     pub luminaires: Vec<LuminaireInstance>,
     occluders: Option<Occluders>,
@@ -239,14 +351,8 @@ pub fn compute(i: Inputs) -> Option<EmergencyResults> {
             ok: r.meets(em::OPEN_AREA_MIN_LX),
         });
     }
-    let routes: Vec<Option<Range>> = e
-        .routes
-        .iter()
-        .map(|route| {
-            let pts = em::route_points(&route.line(), route.width);
-            Range::of(em::on_floor(&lums, &pts, occ))
-        })
-        .collect();
+    let route_pts: Vec<Vec<DVec2>> = e.routes.iter().map(|route| em::route_points(&route.line(), route.width)).collect();
+    let routes: Vec<Option<Range>> = route_pts.iter().map(|pts| Range::of(em::on_floor(&lums, pts, occ))).collect();
     for (route, r) in e.routes.iter().zip(&routes) {
         let Some(r) = r else { continue };
         checks.push(Check {
@@ -291,6 +397,84 @@ pub fn compute(i: Inputs) -> Option<EmergencyResults> {
             ok: *ev >= em::EQUIPMENT_MIN_LX && *near <= em::EQUIPMENT_NEAR_M,
         });
     }
+    // Escape signs: those lit from outside need light, and each route needs a sign in view.
+    let signs: Vec<Option<SignResult>> = e
+        .signs
+        .iter()
+        .map(|s| {
+            let (v, _) = s.place(i.outline)?;
+            let outside = (s.lighting == SignLighting::Outside).then(|| {
+                let face = |n: DVec3| direct_illuminance_with(&lums, v.position + n * 1e-4, n, occ);
+                let ev = if v.both_sides { face(v.normal).min(face(-v.normal)) } else { face(v.normal) };
+                let near = lums.iter().map(|l| l.position.truncate().distance(v.position.truncate())).fold(f64::INFINITY, f64::min);
+                (em::luminance(ev, e.sign_green_factor), near)
+            });
+            Some(SignResult { outside })
+        })
+        .collect();
+    for (k, (s, r)) in e.signs.iter().zip(&signs).enumerate() {
+        let Some(SignResult { outside: Some((l, near)) }) = r else { continue };
+        let near_text = if near.is_finite() { format!("{near:.1} m") } else { "–".into() };
+        checks.push(Check {
+            what: format!("Escape sign {} (wall {}), lit from outside", k + 1, s.wall + 1),
+            value: format!("green {l:.2} cd/m² · luminaire {near_text} away"),
+            required: format!("≥ {} cd/m² · luminaire ≤ {} m", em::SIGN_MIN_LUMINANCE, em::SIGN_NEAR_M),
+            ok: *l >= em::SIGN_MIN_LUMINANCE && *near <= em::SIGN_NEAR_M,
+        });
+    }
+    let views: Vec<em::SignView> = e.signs.iter().filter_map(|s| s.place(i.outline).map(|(v, _)| v)).collect();
+    let seen: Vec<Vec<(DVec2, bool)>> = if views.is_empty() {
+        Vec::new()
+    } else {
+        e.routes
+            .iter()
+            .map(|route| {
+                let c = em::centre_points(&route.line());
+                let s = em::signs_seen(&c, &views, i.outline);
+                c.into_iter().zip(s).collect()
+            })
+            .collect()
+    };
+    for (route, s) in e.routes.iter().zip(&seen) {
+        if s.is_empty() {
+            continue;
+        }
+        let share = s.iter().filter(|(_, v)| *v).count() as f64 / s.len() as f64;
+        checks.push(Check {
+            what: format!("{}: an escape sign in view", route.name),
+            value: format!("{:.0} % of the route", 100.0 * share),
+            required: "all of it".into(),
+            ok: s.iter().all(|(_, v)| *v),
+        });
+    }
+    // Two luminaires, so that one failing leaves no route or open area dark.
+    if e.two_luminaires && !lums.is_empty() && (!e.routes.is_empty() || e.open_area) {
+        checks.push(Check {
+            what: "Two luminaires (BS 5266-1)".into(),
+            value: format!("{}", lums.len()),
+            required: "≥ 2".into(),
+            ok: lums.len() >= 2,
+        });
+        let mut pts: Vec<(DVec3, DVec3)> = route_pts.iter().flatten().map(|p| (p.extend(1e-6), DVec3::Z)).collect();
+        if e.open_area {
+            for j in 0..grid.nv {
+                for u in 0..grid.nu {
+                    if grid.is_active(u, j) {
+                        pts.push((grid.point(u, j) + DVec3::Z * 1e-6, DVec3::Z));
+                    }
+                }
+            }
+        }
+        if let Some((k, min)) = em::worst_single_failure(&lums, &pts, occ) {
+            let g = &i.groups[with_groups[k].0];
+            checks.push(Check {
+                what: "One luminaire failed".into(),
+                value: format!("min {min:.2} lx ({} failed)", g.name),
+                required: "> 0 lx on routes and open area".into(),
+                ok: min > 1e-6,
+            });
+        }
+    }
     // Disability glare, per group: its brightest luminaire at its own emergency output.
     let mut by_group: Vec<usize> = with_groups.iter().map(|(g, _)| *g).collect();
     by_group.dedup();
@@ -320,7 +504,7 @@ pub fn compute(i: Inputs) -> Option<EmergencyResults> {
                 .collect()
         })
         .unwrap_or_default();
-    Some(EmergencyResults { grid, floor, patches, routes, points, checks, luminaires: lums, occluders: occ.cloned() })
+    Some(EmergencyResults { grid, floor, patches, routes, points, signs, seen, checks, luminaires: lums, occluders: occ.cloned() })
 }
 
 /// The emergency lighting section of the project panel.
@@ -337,6 +521,10 @@ pub fn panel(ui: &mut egui::Ui, app: &mut RGLightApp) {
         ui.label("Open area");
         ui.checkbox(&mut e.open_area, "Check the floor (anti-panic)")
             .on_hover_text("Needed in areas over 60 m², or smaller ones with particular hazards");
+        ui.end_row();
+        ui.label("Two luminaires");
+        ui.checkbox(&mut e.two_luminaires, "One failing leaves nothing dark (BS 5266-1)")
+            .on_hover_text("At least two emergency luminaires, and with any one of them failed every route and the open area still gets some light");
         ui.end_row();
     });
     if !app.groups.iter().any(|g| g.emergency != EmergencyMode::None) {
@@ -400,6 +588,60 @@ pub fn panel(ui: &mut egui::Ui, app: &mut RGLightApp) {
     if let Some(k) = remove {
         e.points.remove(k);
     }
+    // Escape signs.
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Escape signs").strong());
+        if ui.small_button("Add").clicked() {
+            e.signs.push(EscapeSign::default());
+        }
+    });
+    if e.signs.is_empty() {
+        ui.label(RichText::new("Add the exit and direction signs to check that each route has one in view.").weak().small());
+    } else if e.signs.iter().any(|s| s.lighting == SignLighting::Outside) {
+        ui.horizontal(|ui| {
+            ui.label("   green luminance factor");
+            ui.add(egui::DragValue::new(&mut e.sign_green_factor).range(0.01..=1.0).speed(0.005).max_decimals(3))
+                .on_hover_text("How much light the green of a sign lit from outside reflects: luminance = factor × lux ÷ π");
+        });
+    }
+    let mut remove = None;
+    for (k, s) in e.signs.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(format!("Sign {}", k + 1));
+            egui::ComboBox::from_id_salt(("sign_lit", k)).selected_text(s.lighting.name()).width(110.0).show_ui(ui, |ui| {
+                for v in SignLighting::ALL {
+                    ui.selectable_value(&mut s.lighting, v, v.name());
+                }
+            });
+            egui::ComboBox::from_id_salt(("sign_mount", k)).selected_text(s.mounting.name()).width(130.0).show_ui(ui, |ui| {
+                for v in SignMounting::ALL {
+                    ui.selectable_value(&mut s.mounting, v, v.name());
+                }
+            });
+            if ui.small_button("Remove").clicked() {
+                remove = Some(k);
+            }
+        });
+        ui.horizontal(|ui| {
+            let mut wall = s.wall + 1;
+            ui.label("   wall");
+            if ui.add(egui::DragValue::new(&mut wall).range(1..=n_walls)).changed() {
+                s.wall = wall - 1;
+            }
+            ui.label("along");
+            ui.add(egui::DragValue::new(&mut s.offset).range(0.0..=1000.0).speed(0.05).suffix(" m").max_decimals(2));
+            ui.label("height");
+            ui.add(egui::DragValue::new(&mut s.height).range(0.0..=10.0).speed(0.05).suffix(" m").max_decimals(2));
+        });
+        ui.horizontal(|ui| {
+            ui.label("   pictogram height");
+            ui.add(egui::DragValue::new(&mut s.size).range(0.02..=1.0).speed(0.005).suffix(" m").max_decimals(3));
+            ui.label(RichText::new(format!("seen from up to {:.0} m", s.distance())).weak());
+        });
+    }
+    if let Some(k) = remove {
+        e.signs.remove(k);
+    }
     // Results.
     let Some(r) = &app.emergency else { return };
     egui::Grid::new("emergency_checks").num_columns(3).striped(true).show(ui, |ui| {
@@ -455,6 +697,42 @@ pub fn draw_plan(painter: &Painter, app: &RGLightApp, to_screen: &dyn Fn(f64, f6
             None => route.name.clone(),
         };
         painter.text(line[0] + egui::vec2(6.0, -6.0), Align2::LEFT_BOTTOM, label, FontId::proportional(12.0), text);
+    }
+    // Escape signs, with how far they are seen, and route parts with no sign in view.
+    let sign_green = Color32::from_rgb(30, 140, 70);
+    // A sign seen from further than the room is across has its reach left out.
+    let across = {
+        let (lo, hi) = app.outline.iter().fold((DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY)), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+        (hi - lo).length()
+    };
+    for (k, s) in e.signs.iter().enumerate() {
+        let Some((v, n)) = s.place(&app.outline) else { continue };
+        let c = to_screen(v.position.x, v.position.y);
+        let r = v.distance as f32 * scale;
+        let face = egui::vec2(v.normal.x as f32, -v.normal.y as f32);
+        let reach: Vec<Pos2> = if v.both_sides {
+            (0..=64).map(|i| c + egui::Vec2::angled(i as f32 * std::f32::consts::TAU / 64.0) * r).collect()
+        } else {
+            let a0 = face.angle() - std::f32::consts::FRAC_PI_2;
+            (0..=32).map(|i| c + egui::Vec2::angled(a0 + i as f32 * std::f32::consts::PI / 32.0) * r).collect()
+        };
+        if v.distance < across {
+            painter.add(Shape::dashed_line(&reach, Stroke::new(1.0, sign_green.gamma_multiply(0.6)), 6.0, 4.0));
+        }
+        let along = egui::vec2(-face.y, face.x);
+        let (half_w, half_d) = if v.both_sides { (2.0, 8.0) } else { (8.0, 2.5) };
+        let (u, w) = if v.both_sides { (face, along) } else { (along, face) };
+        let quad = vec![c - u * half_w - w * half_d, c + u * half_w - w * half_d, c + u * half_w + w * half_d, c - u * half_w + w * half_d];
+        let bad = results.and_then(|r| r.signs.get(k).copied().flatten()).and_then(|r| r.outside).is_some_and(|(l, near)| l < em::SIGN_MIN_LUMINANCE || near > em::SIGN_NEAR_M);
+        painter.add(Shape::convex_polygon(quad, if bad { Color32::from_rgb(210, 60, 50) } else { sign_green }, Stroke::new(1.0, Color32::WHITE)));
+        let label_at = to_screen(v.position.x + n.x * 0.35, v.position.y + n.y * 0.35);
+        painter.text(label_at, Align2::CENTER_CENTER, format!("S{}", k + 1), FontId::proportional(11.0), text);
+    }
+    if let Some(r) = results {
+        let unseen = Color32::from_rgb(230, 130, 20);
+        for p in r.seen.iter().flatten().filter(|(_, v)| !*v) {
+            painter.circle_filled(to_screen(p.0.x, p.0.y), 2.5, unseen);
+        }
     }
     for (k, s) in e.points.iter().enumerate() {
         let Some((p, n)) = s.place(&app.outline) else { continue };

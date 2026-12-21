@@ -16,7 +16,14 @@ Notable changes to RGLight, newest first. Dates are when the version was release
   Direct light only, with shadows from furniture, times an emergency maintenance factor. The
   plan, 3D and the PDF report can show the emergency light; the report lists every check.
   The glare limits above 3 m mounting height were taken from secondary sources.
-- Project format version 14.
+- Escape signs on the walls, flat or sticking out with two faces, lit from inside or outside.
+  Each is recognised up to 200 (lit from inside) or 100 (lit from outside) times its pictogram
+  height; the plan shows how far, and marks in orange the parts of a route with no sign in
+  view (in front of a face, near enough, no wall in between). A sign lit from outside needs an
+  emergency luminaire within 2 m and at least 2 cd/m² on its green.
+- Two-luminaire rule (BS 5266-1): at least two emergency luminaires, and with any one of them
+  failed every escape route and the open area still gets some light.
+- Project format version 15.
 - Shading: an overhang above a window (depth, height above the head, how far it runs past the
   sides) and fins at its sides. They block the sky, the ground and the sun, and show on the
   plan, in 3D and in the report.

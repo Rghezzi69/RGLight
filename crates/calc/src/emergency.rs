@@ -15,6 +15,12 @@
 //!   at least 5 lx vertical at the equipment, with a luminaire within 2 m of it horizontally.
 //! - **Disability glare**: within 60°–90° from the downward vertical, a luminaire's intensity
 //!   may not exceed a limit that grows with its mounting height.
+//! - **Escape signs**: a sign can be recognised up to a viewing distance of z times the height
+//!   of its pictogram, with z = 200 for a sign lit from inside and 100 for one lit from
+//!   outside. A sign lit from outside needs a luminaire within 2 m of it, and its green at
+//!   least 2 cd/m².
+//! - **Two luminaires** (BS 5266-1): an escape route or open area is lit by at least two
+//!   emergency luminaires, so that one failing does not leave it in darkness.
 
 use crate::{direct_illuminance_with, LuminaireInstance};
 use crate::radiosity::Occluders;
@@ -39,6 +45,103 @@ pub const EQUIPMENT_MIN_LX: f64 = 5.0;
 pub const EQUIPMENT_NEAR_M: f64 = 2.0;
 /// Routes are sampled at most this far apart along and across them (m).
 pub const ROUTE_STEP: f64 = 0.1;
+/// Escape signs: the viewing distance over the pictogram height, for a sign lit from inside
+/// and one lit from outside.
+pub const SIGN_FACTOR_INTERNAL: f64 = 200.0;
+pub const SIGN_FACTOR_EXTERNAL: f64 = 100.0;
+/// Smallest luminance of a sign's safety colour (cd/m²), and the furthest a luminaire may be
+/// from a sign lit from outside, horizontally (m).
+pub const SIGN_MIN_LUMINANCE: f64 = 2.0;
+pub const SIGN_NEAR_M: f64 = 2.0;
+/// The eye height of someone walking a route (m), for distances to signs.
+pub const EYE_HEIGHT: f64 = 1.6;
+
+/// The furthest a sign with a pictogram `size` metres high can be recognised from (m).
+pub fn viewing_distance(size: f64, lit_inside: bool) -> f64 {
+    size.max(0.0) * if lit_inside { SIGN_FACTOR_INTERNAL } else { SIGN_FACTOR_EXTERNAL }
+}
+
+/// The luminance (cd/m²) of a matt colour with luminance factor `factor` under `lux`.
+pub fn luminance(lux: f64, factor: f64) -> f64 {
+    lux * factor / std::f64::consts::PI
+}
+
+/// An escape sign as seen from a route.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SignView {
+    /// The middle of its face.
+    pub position: DVec3,
+    /// The way its face looks (horizontal).
+    pub normal: DVec3,
+    /// Printed on both faces, as a sign that sticks out from a wall or hangs.
+    pub both_sides: bool,
+    /// Its viewing distance (m).
+    pub distance: f64,
+}
+
+impl SignView {
+    /// Can someone with their eyes at `eye` recognise the sign? Near enough, in front of a
+    /// face, and with no wall of the room `outline` in between.
+    pub fn seen_from(&self, eye: DVec3, outline: &[DVec2]) -> bool {
+        let to_eye = eye - self.position;
+        if to_eye.length() > self.distance {
+            return false;
+        }
+        let facing = to_eye.dot(self.normal);
+        if facing <= 1e-9 && !(self.both_sides && facing < -1e-9) {
+            return false;
+        }
+        let (a, b) = (eye.truncate(), self.position.truncate());
+        let n = outline.len();
+        !(0..n).any(|k| segments_cross(a, b, outline[k], outline[(k + 1) % n]))
+    }
+}
+
+/// Do two plan segments cross (touching at an end does not count)?
+fn segments_cross(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> bool {
+    let side = |p: DVec2, q: DVec2, r: DVec2| (q - p).perp_dot(r - p);
+    let (d1, d2) = (side(c, d, a), side(c, d, b));
+    let (d3, d4) = (side(a, b, c), side(a, b, d));
+    d1 * d2 < -1e-12 && d3 * d4 < -1e-12
+}
+
+/// Points along the centre line of a route, at most [`ROUTE_STEP`] apart, ends included.
+pub fn centre_points(points: &[DVec2]) -> Vec<DVec2> {
+    let mut out = Vec::new();
+    for (k, w) in points.windows(2).enumerate() {
+        let (a, b) = (w[0], w[1]);
+        let len = a.distance(b);
+        if len < 1e-9 {
+            continue;
+        }
+        let along = ((len / ROUTE_STEP).ceil() as usize).max(1);
+        for i in usize::from(k > 0 && !out.is_empty())..=along {
+            out.push(a.lerp(b, i as f64 / along as f64));
+        }
+    }
+    out
+}
+
+/// For each point of a route's centre line, whether some sign can be recognised from it.
+pub fn signs_seen(centre: &[DVec2], signs: &[SignView], outline: &[DVec2]) -> Vec<bool> {
+    centre.iter().map(|p| signs.iter().any(|s| s.seen_from(p.extend(EYE_HEIGHT), outline))).collect()
+}
+
+/// With any one emergency luminaire failed, the smallest light left at the points (lx), and
+/// which luminaire failing leaves the least; None with fewer than two luminaires or no points.
+pub fn worst_single_failure(luminaires: &[LuminaireInstance], points: &[(DVec3, DVec3)], occluders: Option<&Occluders>) -> Option<(usize, f64)> {
+    if luminaires.len() < 2 || points.is_empty() {
+        return None;
+    }
+    let each: Vec<Vec<f64>> = luminaires
+        .iter()
+        .map(|l| points.iter().map(|&(p, n)| direct_illuminance_with(std::slice::from_ref(l), p, n, occluders)).collect())
+        .collect();
+    let total: Vec<f64> = (0..points.len()).map(|i| each.iter().map(|c| c[i]).sum()).collect();
+    (0..luminaires.len())
+        .map(|k| (k, total.iter().zip(&each[k]).map(|(t, c)| (t - c).max(0.0)).fold(f64::INFINITY, f64::min)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+}
 
 /// The disability glare limits for a luminaire mounted `height` metres above the floor: the
 /// largest intensity (cd) within 60°–90° from the downward vertical for escape routes and
@@ -219,5 +322,46 @@ mod tests {
         assert_eq!(high_risk_min(500.0), 50.0);
         assert_eq!(high_risk_min(100.0), 15.0);
         assert!(Range::of([f64::NAN]).is_none());
+    }
+
+    #[test]
+    fn signs_are_seen_from_in_front_within_their_distance() {
+        assert!((viewing_distance(0.15, true) - 30.0).abs() < 1e-12);
+        assert!((viewing_distance(0.15, false) - 15.0).abs() < 1e-12);
+        assert!((luminance(62.832, 0.1) - 2.0).abs() < 1e-4);
+        // An L-shaped room: a sign on the south wall at x = 1 looking north.
+        let room = [DVec2::ZERO, DVec2::new(10.0, 0.0), DVec2::new(10.0, 4.0), DVec2::new(4.0, 4.0), DVec2::new(4.0, 10.0), DVec2::new(0.0, 10.0)];
+        let s = SignView { position: DVec3::new(1.0, 1e-4, 2.2), normal: DVec3::Y, both_sides: false, distance: 15.0 };
+        let eye = |x, y| DVec3::new(x, y, EYE_HEIGHT);
+        assert!(s.seen_from(eye(1.0, 9.0), &room));
+        assert!(!s.seen_from(eye(1.0, -1.0), &room), "behind the sign");
+        let far = SignView { distance: 5.0, ..s };
+        assert!(!far.seen_from(eye(1.0, 9.0), &room), "too far");
+        // Round the corner of the L the wall is in the way.
+        let s2 = SignView { position: DVec3::new(9.0, 1e-4, 2.2), ..s };
+        assert!(!s2.seen_from(eye(2.0, 9.0), &room));
+        assert!(s2.seen_from(eye(5.0, 3.0), &room));
+        // A sign sticking out from a wall is seen from both sides, but not edge on.
+        let p = SignView { position: DVec3::new(5.0, 0.15, 2.2), normal: DVec3::X, both_sides: true, distance: 15.0 };
+        assert!(p.seen_from(eye(1.0, 1.0), &room) && p.seen_from(eye(9.0, 1.0), &room));
+        assert!(!p.seen_from(eye(5.0, 3.0), &room));
+        // The centre line of a bent route: 11 + 10 points.
+        let c = centre_points(&[DVec2::ZERO, DVec2::new(1.0, 0.0), DVec2::new(1.0, 1.0)]);
+        assert_eq!(c.len(), 21);
+        // The first leg runs level with the face; the second leg, going north, is in front of it.
+        assert_eq!(signs_seen(&c, &[s], &room).iter().filter(|v| **v).count(), 10);
+    }
+
+    #[test]
+    fn one_luminaire_failing() {
+        let a = LuminaireInstance::new(isotropic(100.0), DVec3::new(0.0, 0.0, 2.5));
+        let b = LuminaireInstance::new(isotropic(50.0), DVec3::new(4.0, 0.0, 2.5));
+        let pts = [(DVec3::new(0.0, 0.0, 1e-6), DVec3::Z), (DVec3::new(4.0, 0.0, 1e-6), DVec3::Z)];
+        assert!(worst_single_failure(std::slice::from_ref(&a), &pts, None).is_none());
+        let (k, e) = worst_single_failure(&[a.clone(), b.clone()], &pts, None).unwrap();
+        // Losing the brighter one leaves the point under it with b's light only.
+        assert_eq!(k, 0);
+        let d2: f64 = 2.5 * 2.5 + 16.0;
+        assert!((e - 50.0 * (2.5 / d2.sqrt()) / d2).abs() < 1e-6, "{e}");
     }
 }
