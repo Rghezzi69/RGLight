@@ -25,7 +25,8 @@ const OLD_FORMAT_TAG: &str = "lightplan-project";
 /// 10: doors and internal openings.
 /// 11: weather files and the year's settings.
 /// 12: overhangs, side fins and blinds.
-const VERSION: u32 = 12;
+/// 13: the sky model for sunlight (Perez or a CIE standard general sky).
+const VERSION: u32 = 13;
 
 #[derive(Serialize, Deserialize)]
 pub struct ProjectFile {

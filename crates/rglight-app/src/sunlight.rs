@@ -37,6 +37,55 @@ impl SunSky {
     }
 }
 
+/// How the sky's light is spread over the sky at the chosen moment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum SkyModel {
+    /// Perez all-weather sky, from the sun's position and the sky's light: the glow round
+    /// the sun and the bright horizon change with how clear the sky is.
+    #[default]
+    Perez,
+    /// One of the 15 CIE standard general skies (ISO 15469), by type.
+    Cie(u8),
+    /// Before version 0.4: a uniform sky, or the CIE overcast sky when overcast.
+    Simple,
+}
+
+impl SkyModel {
+    pub fn all() -> Vec<SkyModel> {
+        let mut v = vec![SkyModel::Perez];
+        v.extend((1..=15).map(SkyModel::Cie));
+        v.push(SkyModel::Simple);
+        v
+    }
+
+    pub fn name(self) -> String {
+        match self {
+            SkyModel::Perez => "Perez all-weather sky".into(),
+            SkyModel::Cie(k) => format!("CIE standard sky {k}: {}", calc::sky::CIE_NAMES[(k.clamp(1, 15) - 1) as usize]),
+            SkyModel::Simple => "Uniform sky (CIE overcast when overcast)".into(),
+        }
+    }
+
+    pub fn short_name(self) -> String {
+        match self {
+            SkyModel::Perez => "Perez all-weather sky".into(),
+            SkyModel::Cie(k) => format!("CIE standard sky type {k}"),
+            SkyModel::Simple => "Uniform sky".into(),
+        }
+    }
+
+    /// The sky for the calculation.
+    pub fn sky(self, sun: Option<DVec3>, overcast: bool, direct_normal: f64, diffuse_horizontal: f64) -> Sky {
+        match (self, sun) {
+            (SkyModel::Simple, _) | (_, None) => {
+                if overcast { Sky::CieOvercast } else { Sky::Uniform }
+            }
+            (SkyModel::Perez, Some(s)) => Sky::perez(s, direct_normal, diffuse_horizontal),
+            (SkyModel::Cie(k), Some(s)) => Sky::cie(k.clamp(1, 15) as usize, s),
+        }
+    }
+}
+
 /// A city with its standard time zone (hours ahead of UTC, without daylight saving).
 pub struct Place {
     pub name: &'static str,
@@ -96,6 +145,8 @@ pub struct SunInputs {
     /// Direction of north on the plan, clockwise from straight up.
     pub north_deg: f64,
     pub sky: SunSky,
+    /// How the sky's light is spread over the sky.
+    pub sky_model: SkyModel,
     /// Sun lower than this is not counted in the hours of sun (degrees). EN 17037 sets a
     /// minimum altitude that depends on the latitude.
     pub min_altitude_deg: f64,
@@ -142,6 +193,7 @@ impl Default for SunInputs {
             hour: 12.0,
             north_deg: 0.0,
             sky: SunSky::Clear,
+            sky_model: SkyModel::Perez,
             min_altitude_deg: 0.0,
             annual: Default::default(),
             weather: None,
@@ -159,16 +211,17 @@ impl SunInputs {
         sun::sunrise_sunset(self.latitude, self.longitude, self.year, self.month, self.day, self.utc_offset)
     }
 
-    /// The moment for the calculation; the diffuse sky uses the CIE overcast distribution
-    /// for an overcast sky and a uniform one otherwise.
+    /// The moment for the calculation: the light from the chosen sky, spread over the sky by
+    /// the chosen sky model.
     pub fn moment(&self, ground_reflectance: f64) -> Moment {
         let p = self.position();
         let (direct_normal, diffuse_horizontal) = self.sky.condition().outdoor(p.altitude_deg);
+        let sun = (p.altitude_deg > 0.0).then(|| sun::direction(&p, self.north_deg));
         Moment {
-            sun: (p.altitude_deg > 0.0).then(|| sun::direction(&p, self.north_deg)),
+            sun,
             direct_normal,
             diffuse_horizontal,
-            sky: if self.sky == SunSky::Overcast { Sky::CieOvercast } else { Sky::Uniform },
+            sky: self.sky_model.sky(sun, self.sky == SunSky::Overcast, direct_normal, diffuse_horizontal),
             ground_reflectance,
         }
     }
@@ -433,6 +486,15 @@ pub fn sun_panel(ui: &mut egui::Ui, s: &mut SunInputs, has_blinds: bool) {
                 ui.selectable_value(&mut s.sky, k, k.name());
             }
         });
+        ui.end_row();
+        ui.label("Sky model");
+        egui::ComboBox::from_id_salt("sun_sky_model").width(220.0).selected_text(s.sky_model.short_name()).show_ui(ui, |ui| {
+            for m in SkyModel::all() {
+                ui.selectable_value(&mut s.sky_model, m, m.name());
+            }
+        })
+        .response
+        .on_hover_text("How the sky's light is spread over the sky. Perez follows the sky above from how clear it is; a CIE standard sky is one of 15 fixed types, from overcast to clear. The year's calculation always uses Perez.");
         ui.end_row();
         if has_blinds {
             ui.label("Blinds");

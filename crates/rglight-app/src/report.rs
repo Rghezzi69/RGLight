@@ -1010,7 +1010,7 @@ fn sun_results(r: &mut Report, app: &RGLightApp) {
     r.para(
         &format!(
             "{}, {} at {} ({}): {sun_text}. {} sky: direct normal {:.0} lx, diffuse horizontal {:.0} lx. North is {:.0}° clockwise \
-             from the top of the plan. Ground reflectance {:.0} %.{}",
+             from the top of the plan. Sky model: {}. Ground reflectance {:.0} %.{}",
             i.place_text(),
             i.date_text(),
             crate::sunlight::clock(i.hour),
@@ -1019,6 +1019,7 @@ fn sun_results(r: &mut Report, app: &RGLightApp) {
             dn,
             dh,
             i.north_deg,
+            i.sky_model.short_name(),
             app.room.daylight.ground_reflectance * 100.0,
             match i.blinds {
                 crate::sunlight::BlindMode::Open => String::new(),
@@ -1108,10 +1109,11 @@ fn year_results(r: &mut Report, app: &RGLightApp) {
             r.table(&[col("Blinds closed (IES LM-83 rule)", 170.0, Align::Left), col("Occupied h", 70.0, Align::Right), col("of occupied", 70.0, Align::Right)], &rows);
         }
     }
-    let method = "Illuminance in each hour uses daylight coefficients: each point's light from a uniform sky (hours of sunshine) or a CIE \
-                  overcast sky (other hours), from the ground, and from the sun, all with light reflected inside the room. Direct sun is found \
+    let method = "Illuminance in each hour uses daylight coefficients: each point's light from each of 217 points on the sky (every 10° of \
+                  altitude and 15° of azimuth, and the zenith), from the ground, and from the sun, all with light reflected inside the room. The \
+                  sky in each hour is the Perez all-weather sky for the hour's sun and light, interpolated between those points. Direct sun is found \
                   exactly for each hour; the sun's reflected light is interpolated from the sun on a grid over the sky every 10° of altitude and \
-                  15° of azimuth (TC20 in VALIDATION.md: within 1 % of the full calculation for an hour, 2 % for any moment). Blinds, where a \
+                  15° of azimuth (TC20 in VALIDATION.md: within 3 % of the full calculation of an hour under the same sky, 2 % for the sun's reflected light at any moment). Blinds, where a \
                   window has them, close by the IES LM-83 rule: in an occupied hour in which more than 2 % of the workplane gets over 1000 lx of \
                   direct sun, those that take the most of it out of the sun close until no more than 2 % does; closed, they pass their share \
                   of the light on the window diffusely. Daylight autonomy and sDA count the blinds; ASE and the EN 17037 hourly method have them \
@@ -1375,8 +1377,10 @@ fn notes(r: &mut Report, reflected: (bool, bool), daylight: bool, sun: bool, doo
         for s in [
             "Sunlight is calculated for one moment. The sun's position follows the NOAA solar calculator (accurate to about \
              0.01°; atmospheric refraction is not added). Outdoor light follows the IES daylight availability model for the \
-             chosen sky, with a uniform sky luminance for clear and partly cloudy skies and the CIE overcast distribution for \
-             an overcast sky. Those model coefficients were entered by hand: check them before relying on absolute values.",
+             chosen sky; those model coefficients were entered by hand: check them before relying on absolute values. The sky's \
+             light is spread over the sky by the chosen sky model: the Perez all-weather sky (from the sun's position and the \
+             direct and diffuse light), one of the 15 CIE standard general skies (ISO 15469), or a uniform sky (the CIE overcast \
+             sky when overcast). Each is scaled to give the diffuse horizontal illuminance (TC22).",
             "Direct sun reaches a point when the ray towards the sun leaves through an opening without crossing a wall, the \
              ceiling or furniture. Window reveals, overhangs, fins and outside buildings block it, and so do closed \
              blinds, which instead pass a share of the light on the window evenly. The ground outside is lit by the sun and the sky.",

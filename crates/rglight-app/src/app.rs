@@ -1127,7 +1127,7 @@ impl RGLightApp {
         // Hours of sun over the day: independent of the time of day and the sky.
         match &prepared {
             Some(prepared) if room.sun.enabled && room.daylight_openings() => {
-                let day = crate::sunlight::SunInputs { hour: 0.0, sky: Default::default(), blinds: Default::default(), ..room.sun.clone() };
+                let day = crate::sunlight::SunInputs { hour: 0.0, sky: Default::default(), sky_model: Default::default(), blinds: Default::default(), ..room.sun.clone() };
                 let key = (scene.clone(), day, [room.workplane, margin, spacing]);
                 if self.sun_hours.is_none() || self.sun_hours_key.as_ref() != Some(&key) {
                     let daylight = calc::daylight::Daylight::new(&scene, room.daylight.to_calc());

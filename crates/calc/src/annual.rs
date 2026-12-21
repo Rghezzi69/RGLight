@@ -9,6 +9,8 @@
 //! (every 10° of altitude and 15° of azimuth) and interpolated between them.
 
 use crate::daylight::{self, Daylight, DaylightSettings, Sky, OUTDOOR};
+use crate::sky::NODES;
+use std::f64::consts::PI;
 use crate::radiosity::{Prepared, Scene, Surface};
 use crate::sun;
 use glam::DVec3;
@@ -207,15 +209,28 @@ pub struct Coefficients {
     daylight: Daylight,
     occluders: Option<crate::radiosity::Occluders>,
     points: Vec<Point>,
-    /// Per point, per lux of the sky's horizontal illuminance: uniform and CIE overcast
-    /// skies (ground black), and per lux of light on the ground with reflectance 1.
-    uniform: Vec<f64>,
-    overcast: Vec<f64>,
+    /// Per point, then per node of the sky grid: illuminance per unit luminance of the node
+    /// (ground black), point after point.
+    sky: Vec<f64>,
+    /// Per point, per lux of light on the ground with reflectance 1.
     ground: Vec<f64>,
     /// Corners of the grid on the sky around the sun's path: its reflected light per lux of
     /// direct normal illuminance, per point (None when the sun there does not reach in).
     bins: HashMap<(i32, i32), Option<Vec<f64>>>,
     ground_reflectance: f64,
+}
+
+/// The sky of an hour at the nodes of the sky grid (cd/m²): a Perez all-weather sky for the
+/// hour's sun and light; a CIE overcast sky (type 1) when the sun is below the horizon.
+pub fn sky_luminances(sky: &HourSky) -> Vec<f64> {
+    if sky.diffuse_horizontal <= 0.0 {
+        return vec![0.0; NODES];
+    }
+    let d = match sky.sun {
+        Some(s) => crate::sky::Distribution::perez(s, sky.direct_normal, sky.diffuse_horizontal),
+        None => crate::sky::Distribution::cie(1, DVec3::Z),
+    };
+    crate::sky::basis().luminances(&d, sky.diffuse_horizontal)
 }
 
 /// Daylight factor per lux outside at the points, then at the patches when asked.
@@ -233,10 +248,9 @@ struct BlindWindow {
     open: Coefficients,
     /// Closed: illuminance at each point per lux on the outer face.
     glow: Vec<f64>,
-    /// Illuminance on the outer face per lux of the sky's horizontal illuminance: uniform
-    /// and overcast skies, and per lux on the ground with reflectance 1.
-    out_uniform: f64,
-    out_overcast: f64,
+    /// Illuminance on the outer face per unit luminance of each node of the sky grid, and
+    /// per lux on the ground with reflectance 1.
+    out_sky: Vec<f64>,
     out_ground: f64,
     one: Daylight,
 }
@@ -249,23 +263,16 @@ impl BlindWindow {
         let mut shut = one.clone();
         shut.set_closed(source, one.closed_luminance(source) * OUTDOOR);
         let glow = per_point(&daylight::solve_daylight(shut, prepared, tolerance), points, prepared, include_patches);
-        let outside = |sky: Sky, ground: f64| {
-            let mut d = one.clone();
-            d.settings = DaylightSettings { sky, ground_reflectance: ground };
-            d.outside_on(source) / OUTDOOR
-        };
-        let out_uniform = outside(Sky::Uniform, 0.0);
-        let out_overcast = outside(Sky::CieOvercast, 0.0);
-        let out_ground = (outside(Sky::Uniform, 1.0) - out_uniform).max(0.0);
-        Self { source, open, glow, out_uniform, out_overcast, out_ground, one }
+        let (out_sky, g) = one.outside_basis(source, crate::sky::basis());
+        Self { source, open, glow, out_sky, out_ground: g / PI, one }
     }
 
     /// Illuminance on the outer face (lx) in an hour.
-    fn outside(&self, sky: &HourSky, ground_reflectance: f64) -> f64 {
-        let k = if sky.sunshine { self.out_uniform } else { self.out_overcast };
+    fn outside(&self, sky: &HourSky, lum: &[f64], ground_reflectance: f64) -> f64 {
+        let from_sky: f64 = self.out_sky.iter().zip(lum).map(|(a, b)| a * b).sum();
         let sun_on_ground = sky.sun.map_or(0.0, |s| sky.direct_normal * s.z.max(0.0));
         let sun = sky.sun.filter(|_| sky.direct_normal > 0.0).map_or(0.0, |s| sky.direct_normal * self.one.sun_outside_on(self.source, s));
-        sky.diffuse_horizontal * k + ground_reflectance * (sky.diffuse_horizontal + sun_on_ground) * self.out_ground + sun
+        from_sky + ground_reflectance * (sky.diffuse_horizontal + sun_on_ground) * self.out_ground + sun
     }
 }
 
@@ -299,16 +306,48 @@ impl Coefficients {
     /// The same for the openings of `base` only.
     pub fn for_daylight(base: &Daylight, prepared: &Prepared, points: Vec<Point>, include_patches: bool, skies: &[HourSky], ground_reflectance: f64, tolerance: f64) -> Self {
         let n_points = points.len();
-        let per_point = |sol: &daylight::DaylightSolution| per_point(sol, &points, prepared, include_patches);
-        let solve = |sky: Sky, ground: f64| {
-            let mut d = base.clone();
-            d.settings = DaylightSettings { sky, ground_reflectance: ground };
-            daylight::solve_daylight(d, prepared, tolerance)
-        };
-        let uniform = per_point(&solve(Sky::Uniform, 0.0));
-        let overcast = per_point(&solve(Sky::CieOvercast, 0.0));
-        let with_ground = per_point(&solve(Sky::Uniform, 1.0));
-        let ground = with_ground.iter().zip(&uniform).map(|(a, b)| (a - b).max(0.0)).collect();
+        let basis = crate::sky::basis();
+        let occ0 = prepared.occluders();
+        // Light arriving directly from each node of the sky grid and from the ground, at
+        // each patch and each point; then, node by node, with inter-reflection.
+        let zero = || (vec![0.0; NODES], 0.0);
+        let patch_direct: Vec<(Vec<f64>, f64)> = prepared
+            .patches
+            .par_iter()
+            .map(|p| match p.surface {
+                Surface::Opening(_) => zero(),
+                _ => base.direct_basis(p.centre + p.normal * 1e-6, p.normal, occ0, basis),
+            })
+            .collect();
+        let point_direct: Vec<(Vec<f64>, f64)> = points.par_iter().map(|&(p, n)| base.direct_basis(p, n, occ0, basis)).collect();
+        let n_all = n_points + if include_patches { prepared.patches.len() } else { 0 };
+        let columns: Vec<Vec<f64>> = (0..=NODES)
+            .into_par_iter()
+            .map(|k| {
+                let pick = |d: &(Vec<f64>, f64)| if k < NODES { d.0[k] } else { d.1 };
+                let direct: Vec<f64> = patch_direct.iter().map(pick).collect();
+                let mut v: Vec<f64> = point_direct.iter().map(pick).collect();
+                if direct.iter().all(|&x| x == 0.0) {
+                    v.resize(n_all, 0.0);
+                    return v;
+                }
+                let sol = prepared.solve(direct, tolerance);
+                for (x, &(p, n)) in v.iter_mut().zip(&points) {
+                    *x += sol.indirect_at(p, n);
+                }
+                if include_patches {
+                    v.extend((0..prepared.patches.len()).map(|j| sol.illuminance(j)));
+                }
+                v
+            })
+            .collect();
+        let mut sky = vec![0.0; n_all * NODES];
+        for (k, col) in columns[..NODES].iter().enumerate() {
+            for (i, &x) in col.iter().enumerate() {
+                sky[i * NODES + k] = x;
+            }
+        }
+        let ground: Vec<f64> = columns[NODES].iter().map(|g| g / PI).collect();
         let mut daylight = base.clone();
         daylight.settings = DaylightSettings { sky: Sky::Uniform, ground_reflectance: 0.0 };
         let occluders = prepared.occluders().cloned();
@@ -348,8 +387,8 @@ impl Coefficients {
         if include_patches {
             all_points.extend(prepared.patches.iter().map(|p| (p.centre + p.normal * 1e-6, p.normal)));
         }
-        debug_assert_eq!(all_points.len(), uniform.len().max(n_points));
-        Self { daylight, occluders, points: all_points, uniform, overcast, ground, bins, ground_reflectance }
+        debug_assert_eq!(all_points.len(), n_all);
+        Self { daylight, occluders, points: all_points, sky, ground, bins, ground_reflectance }
     }
 
     pub fn len(&self) -> usize {
@@ -373,9 +412,14 @@ impl Coefficients {
 
     /// Illuminance at point `i` (lx) in an hour, and the direct sunlight part of it.
     pub fn lux(&self, i: usize, sky: &HourSky) -> (f64, f64) {
-        let k_sky = if sky.sunshine { self.uniform[i] } else { self.overcast[i] };
+        self.lux_nodes(i, sky, &sky_luminances(sky))
+    }
+
+    /// The same with the hour's sky at the nodes of the sky grid, from [`sky_luminances`].
+    pub fn lux_nodes(&self, i: usize, sky: &HourSky, lum: &[f64]) -> (f64, f64) {
+        let from_sky: f64 = self.sky[i * NODES..(i + 1) * NODES].iter().zip(lum).map(|(a, b)| a * b).sum();
         let sun_on_ground = sky.sun.map_or(0.0, |s| sky.direct_normal * s.z.max(0.0));
-        let mut e = sky.diffuse_horizontal * k_sky + self.ground_reflectance * (sky.diffuse_horizontal + sun_on_ground) * self.ground[i];
+        let mut e = from_sky + self.ground_reflectance * (sky.diffuse_horizontal + sun_on_ground) * self.ground[i];
         let direct = self.sun_at(i, sky);
         if let Some(s) = sky.sun.filter(|_| sky.direct_normal > 0.0) {
             for (key, w) in corners(s) {
@@ -429,18 +473,19 @@ impl Model {
     /// Illuminance at point `i` (lx) in an hour with the blinds `closed` (by the order of
     /// [`Self::openings_with_blinds`]; missing ones open), and the direct sun with all blinds open.
     pub fn lux(&self, i: usize, sky: &HourSky, closed: &[bool]) -> (f64, f64) {
-        let outside: Vec<f64> = self.windows.iter().map(|w| w.outside(sky, self.ground_reflectance)).collect();
-        self.lux_with(i, sky, closed, &outside)
+        let lum = sky_luminances(sky);
+        let outside: Vec<f64> = self.windows.iter().map(|w| w.outside(sky, &lum, self.ground_reflectance)).collect();
+        self.lux_with(i, sky, &lum, closed, &outside)
     }
 
-    fn lux_with(&self, i: usize, sky: &HourSky, closed: &[bool], outside: &[f64]) -> (f64, f64) {
-        let (mut e, mut direct) = self.coeffs.lux(i, sky);
+    fn lux_with(&self, i: usize, sky: &HourSky, lum: &[f64], closed: &[bool], outside: &[f64]) -> (f64, f64) {
+        let (mut e, mut direct) = self.coeffs.lux_nodes(i, sky, lum);
         for (k, w) in self.windows.iter().enumerate() {
             if closed.get(k) == Some(&true) {
                 e += outside[k] * w.glow[i];
                 direct += w.open.sun_at(i, sky);
             } else {
-                let (a, b) = w.open.lux(i, sky);
+                let (a, b) = w.open.lux_nodes(i, sky, lum);
                 e += a;
                 direct += b;
             }
@@ -548,6 +593,8 @@ pub fn compute(
         let rho = settings.ground_reflectance;
         let model = Model::new(scene, prepared, points.clone(), include_patches, &skies, rho, tolerance);
         let plane = plane.min(points.len());
+        // The sky of each hour at the nodes of the sky grid.
+        let lums: Vec<Vec<f64>> = skies.par_iter().map(sky_luminances).collect();
         // In each occupied hour with sun, the blinds closed by the LM-83 rule on the plane,
         // and the light on the outside of each window.
         let closed: Vec<Vec<bool>> = skies
@@ -560,14 +607,15 @@ pub fn compute(
         let outside: Vec<Vec<f64>> = skies
             .par_iter()
             .zip(&closed)
-            .map(|(sky, c)| if c.iter().any(|&x| x) { model.windows.iter().map(|w| w.outside(sky, rho)).collect() } else { Vec::new() })
+            .zip(&lums)
+            .map(|((sky, c), lum)| if c.iter().any(|&x| x) { model.windows.iter().map(|w| w.outside(sky, lum, rho)).collect() } else { Vec::new() })
             .collect();
         let blinds_closed = model.windows.iter().enumerate().map(|(k, w)| (w.source, closed.iter().filter(|c| c.get(k) == Some(&true)).count())).collect();
         // Illuminance at point i in hour h (blinds as operated when `operated`), and the
         // direct sun with all blinds open.
         let lux = |i: usize, h: usize, operated: bool| -> (f64, f64) {
             let none: &[bool] = &[];
-            model.lux_with(i, &skies[h], if operated { &closed[h] } else { none }, if operated { &outside[h] } else { &[] })
+            model.lux_with(i, &skies[h], &lums[h], if operated { &closed[h] } else { none }, if operated { &outside[h] } else { &[] })
         };
         let coeffs = &model.coeffs;
         let n_occupied = occupied.iter().filter(|&&o| o).count();

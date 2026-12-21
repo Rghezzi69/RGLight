@@ -17,7 +17,16 @@ Notable changes to RGLight, newest first. Dates are when the version was release
 - Fixed: a building outside or a fin standing on a window's edge could be missed where it
   hid only a thin strip of the window.
 - New accuracy case TC21 (shading and blinds).
-- Projects save as version 12.
+- Sky types: under Sunlight, a sky model spreads the sky's light over the sky: the Perez
+  all-weather sky (the default), which brightens round the sun and towards the horizon as
+  the sky clears, or any of the 15 CIE standard general skies (ISO 15469), from overcast to
+  clear. The earlier uniform sky stays as a choice. Projects from earlier versions open with
+  the Perez sky, so their sunlight results change.
+- The year's calculation uses the Perez sky for every hour, from the weather file's direct
+  and diffuse light, instead of a uniform or overcast sky. Results of the year change.
+- New accuracy case TC22 (CIE general skies and the Perez sky). TC20's limit for one hour
+  of the year is now 3 %, as the sky between the points of the sky grid is interpolated.
+- Projects save as version 13.
 
 ## [0.3.0] - 2026-12-21
 

@@ -49,9 +49,10 @@ illuminance 100 lx).
 | TC17 Obstructions outside | Buildings outside the window of TC9: a long block 8 m away and 10 m high, and a 15 m block to one side, under the uniform and CIE overcast skies, on the floor and on vertical planes; a block as bright as the sky (uniform sky, ground and block reflectance 1), which must disappear; and the block's shadow on the window with the sun 30° high | Brute-force integration with an independent ray–box test, faces of luminance ρ·E/π with E from half the sky (vertical sky illuminance integrated numerically) and half the ground; exact equality; geometry: the window lit above z = 5 − 6 tan 30° | 28 | 0.43 % | 1 % |
 | TC18 Hours of sun | Hours with the sun up at five latitudes on solstices and equinoxes, counted every minute; on the equator at the equinox, the hours of sun at the reference point of a window facing east and one facing west, and of the east window behind a block 6 m away and 8 m high | Day length 2·acos(−tan φ tan δ)/15°; the sun rising due east and passing overhead gives exactly 6 h on each window; the block hides the sun until it is atan(6.7/6) high | 9 | 0.28 % | 0.5 % |
 | TC19 Light between rooms | Two 4 × 4 × 3 m rooms joined by a 1 × 2.1 m door, a point source in one: light leaving through the door equals light arriving in the next room (ρ 0.2, 0.5, 0.8). Then two halves of an 8 × 4 m room joined by an opening the size of the whole wall, against the room calculated in one piece, on a 0.5 m grid at the workplane in each half | Flux balance; the undivided room with 7200 patches | 64 + 64 | 0.27 % (flux), 0.00 % (direct light), 4.5 % (far half, ρ 0.5) | 5 % |
-| TC20 A year of daylight | Hours with the sun up over a year and in winter (21 Sep–21 Mar) at the equator and 50° N, counted every 20 min; a window facing east on the equator; one sunny hour (uniform sky, sun) and one overcast hour, built from daylight coefficients, at four points; daylight autonomy under an unchanging sky | Sum of each day's length 2·acos(−tan φ tan δ)/15°; half of the year's sun; the full calculation of that moment; 100 % exactly where DF × E reaches 300 lx | 14 | 0.96 % | 1 % |
-| TC20b Reflected sun from the sky grid | Every 10 minutes of 21 June at 50° N through a south window, the sun's reflected light interpolated from a grid on the sky (10° × 15°), against the full calculation of each moment | Full calculation | 297 | 2.0 % | 3 % |
+| TC20 A year of daylight | Hours with the sun up over a year and in winter (21 Sep–21 Mar) at the equator and 50° N, counted every 20 min; a window facing east on the equator; a sunny, a hazy and an overcast hour, built from daylight coefficients (the sky grid, the ground, the sun), at four points; daylight autonomy in a year with no sun | Sum of each day's length 2·acos(−tan φ tan δ)/15°; half of the year's sun; the full calculation of that moment under the same Perez sky; 100 % where every sampled hour of the full calculation reaches 300 lx, 0 where none does | 18 | 2.7 % | 3 % |
+| TC20b Reflected sun from the sky grid | Every 10 minutes of 21 June at 50° N through a south window, the sun's reflected light interpolated from a grid on the sky (10° × 15°), against the full calculation of each moment | Full calculation under the same Perez sky | 297 | 2.3 % | 3 % |
 | TC21 Shading and blinds | Sky and ground through a window with an overhang and fins at four points, both skies; sun on the floor from the south (30°, 40°) and the south-west; light on the outer face of a window; a window with closed blinds glowing evenly; one sunny and one overcast hour of a year with blinds, against the full calculation of that moment with the same blinds closed by the LM-83 rule | Brute force tracing each ray past the shading; the sunlit area 2 m·(1.3 m − 0.8 m·tan α)/tan α; (1 + ρ)·E/2 and cos θ; L·∫cos θ cos θw/d² dA; the full calculation | 25 | 0.44 % | 1 % |
+| TC22 General skies | CIE standard general skies (ISO 15469) and the Perez all-weather sky: L/Lz for types 1 and 12 against the published examples; types 1, 7 and 12 and two Perez skies scaled to the outdoor illuminance, and their light on vertical planes facing three ways; the sky component through a rooflight and a window at five points, for type 12 and the two Perez skies, with the sun in front of the window | Published values (CIE S 011 examples as given by the colour library); a sum over 10⁶ directions of the sky; brute-force integration over the opening, 10⁶ elements | 37 | 0.45 % | 1 % |
 
 ### Area sources: why it matters
 
@@ -75,14 +76,14 @@ distance, which keeps the error under 1 %.
   room with a whole wall open; much less with an ordinary door). Daylight does not
   pass between rooms, and wall grids and glare count light from the next room as
   reflected light only.
-- **A year, in full**: the sky in each hour is uniform (sunny hours) or CIE overcast
-  (others), not the Perez all-weather sky. Blinds close window by window by the LM-83
+- **A year, in full**: the sky in each hour is the Perez all-weather sky, interpolated
+  between 217 points on the sky, which smooths the bright patch round a clear sun
+  (TC20, up to 2.7 %). Blinds close window by window by the LM-83
   rule judged on the workplane, and pass light evenly when closed; they are not
   modelled as slats. Overhangs, fins and reveals do not reflect light. Sunlit faces of buildings outside are left out of the year.
   EN 17037's daylight hours are taken as the hours with the sun above the horizon.
-- **CIE general skies other than overcast and uniform** (ISO 15469 types 2–15).
-  For sunlight, a clear or partly cloudy sky's diffuse light is taken as
-  uniform, and the outdoor illuminances follow the IES daylight availability
+- **Outdoor light for sunlight**: the outdoor illuminances for a clear, partly
+  cloudy or overcast sky follow the IES daylight availability
   model with coefficients entered from memory: the sun's geometry is checked
   (TC12–TC14), the absolute outdoor levels are not.
 - **Experimental cases** (measured rooms): these need the CIE measurement data.

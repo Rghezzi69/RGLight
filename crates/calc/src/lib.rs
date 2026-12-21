@@ -6,6 +6,7 @@
 //! any outline, with furniture, come from [`radiosity`].
 
 pub mod annual;
+pub mod sky;
 pub mod ceiling;
 pub mod daylight;
 pub mod floor;

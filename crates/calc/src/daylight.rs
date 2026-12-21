@@ -64,23 +64,78 @@ pub const GLASS_INDEX: f64 = 1.52;
 /// Diffuse reflectance given to glazing when it reflects light back into the room.
 pub const GLASS_REFLECTANCE: f64 = 0.08;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+// A general sky carries its scale and vertical illuminances (about 300 bytes); skies are
+// copied once per calculation, not per ray.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Sky {
     /// CIE standard overcast sky: three times brighter at the zenith than at the horizon.
     #[default]
     CieOvercast,
     /// Uniform sky: the same luminance in every direction.
     Uniform,
+    /// A CIE standard general sky or a Perez sky (see [`crate::sky`]), scaled to [`OUTDOOR`]:
+    /// `scale` turns its relative luminance into cd/m², and `vertical` is the illuminance on a
+    /// vertical plane facing every 15° of azimuth from the x axis.
+    General { distribution: crate::sky::Distribution, scale: f64, vertical: [f64; 24] },
 }
 
 impl Sky {
+    /// A sky of the CIE / Perez form, scaled to [`OUTDOOR`] horizontal illuminance.
+    pub fn general(distribution: crate::sky::Distribution) -> Sky {
+        let f = |d: DVec3| distribution.relative(d);
+        let h = crate::sky::integrate(f, DVec3::Z);
+        let scale = if h > 0.0 { OUTDOOR / h } else { 0.0 };
+        let vertical = std::array::from_fn(|j| {
+            let a = (j as f64 * 15.0).to_radians();
+            scale * crate::sky::integrate(f, DVec3::new(a.cos(), a.sin(), 0.0))
+        });
+        Sky::General { distribution, scale, vertical }
+    }
+
+    /// CIE standard general sky of type 1–15 with the sun at `sun`.
+    pub fn cie(kind: usize, sun: DVec3) -> Sky {
+        Sky::general(crate::sky::Distribution::cie(kind, sun))
+    }
+
+    /// Perez all-weather sky for the sun at `sun` and the given illuminances (lx).
+    pub fn perez(sun: DVec3, direct_normal: f64, diffuse_horizontal: f64) -> Sky {
+        Sky::general(crate::sky::Distribution::perez(sun, direct_normal, diffuse_horizontal))
+    }
+
     /// Luminance (cd/m²) toward a direction with sine of altitude `sin_alt`,
-    /// scaled so the unobstructed horizontal illuminance is [`OUTDOOR`].
+    /// scaled so the unobstructed horizontal illuminance is [`OUTDOOR`]. For a general sky,
+    /// in the vertical plane through the x axis.
     pub fn luminance(self, sin_alt: f64) -> f64 {
         match self {
             Sky::Uniform => OUTDOOR / PI,
             // E_h = 7π Lz / 9 for the CIE overcast sky.
             Sky::CieOvercast => OUTDOOR * 9.0 / (7.0 * PI) * (1.0 + 2.0 * sin_alt.clamp(0.0, 1.0)) / 3.0,
+            Sky::General { .. } => {
+                let s = sin_alt.clamp(0.0, 1.0);
+                self.luminance_towards(DVec3::new((1.0 - s * s).sqrt(), 0.0, s))
+            }
+        }
+    }
+
+    /// Luminance (cd/m²) toward the unit direction `d` (above the horizon).
+    pub fn luminance_towards(self, d: DVec3) -> f64 {
+        match self {
+            Sky::General { distribution, scale, .. } => scale * distribution.relative(d),
+            _ => self.luminance(d.z),
+        }
+    }
+
+    /// Illuminance from the sky alone on an unobstructed vertical plane facing the
+    /// horizontal direction `n`.
+    pub fn vertical_illuminance_facing(self, n: DVec3) -> f64 {
+        match self {
+            Sky::General { vertical, .. } => {
+                let a = n.y.atan2(n.x).to_degrees().rem_euclid(360.0) / 15.0;
+                let (i, f) = (a.floor() as usize % 24, a - a.floor());
+                vertical[i] * (1.0 - f) + vertical[(i + 1) % 24] * f
+            }
+            _ => self.vertical_illuminance(),
         }
     }
 
@@ -91,6 +146,7 @@ impl Sky {
             Sky::Uniform => OUTDOOR / 2.0,
             // L = C (1 + 2 sin α)/3 with C = 9·OUTDOOR/(7π): 2C/3 · (π/4 + 2/3).
             Sky::CieOvercast => OUTDOOR * (6.0 / 28.0 + 4.0 / (7.0 * PI)),
+            Sky::General { vertical, .. } => vertical.iter().sum::<f64>() / 24.0,
         }
     }
 }
@@ -370,6 +426,15 @@ pub struct Daylight {
     pub sun_on_obstructions: Option<(DVec3, f64)>,
 }
 
+/// What a ray leaving an opening meets, with a building face's outward normal.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hit {
+    Sky,
+    Ground,
+    Shade,
+    Obstruction(usize, DVec3),
+}
+
 /// What a ray leaving an opening meets.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Seen {
@@ -497,7 +562,7 @@ impl Daylight {
             let e = if n.z > 0.5 {
                 OUTDOOR
             } else {
-                self.settings.sky.vertical_illuminance() + self.settings.ground_luminance() * PI / 2.0
+                self.settings.sky.vertical_illuminance_facing(n) + self.settings.ground_luminance() * PI / 2.0
             };
             let sun = self.sun_on_obstructions.map_or(0.0, |(s, edn)| {
                 let c = n.dot(s);
@@ -505,7 +570,7 @@ impl Daylight {
             });
             return (Seen::Obstruction(k), o.reflectance.clamp(0.0, 1.0) * (e + sun) / PI);
         }
-        if d.z >= 0.0 { (Seen::Sky, self.settings.sky.luminance(d.z)) } else { (Seen::Ground, self.settings.ground_luminance()) }
+        if d.z >= 0.0 { (Seen::Sky, self.settings.sky.luminance_towards(d)) } else { (Seen::Ground, self.settings.ground_luminance()) }
     }
 
     /// Distance to the nearest shading a ray meets.
@@ -526,17 +591,125 @@ impl Daylight {
     /// facing `normal`, with obstruction by `occluders`.
     pub fn direct_at(&self, point: DVec3, normal: DVec3, occluders: Option<&Occluders>) -> f64 {
         let n = normal.normalize_or_zero();
-        self.apertures.iter().map(|a| self.through(a, point, n, occluders)).sum()
+        let ground = self.settings.ground_luminance();
+        let plain = self.obstructions.is_empty() && self.shades.is_empty();
+        let mut e = 0.0;
+        let mut add = |a: &Aperture, centre: DVec3, dir: DVec3, w: f64| {
+            let lum = match a.closed {
+                Some(l) => l,
+                None if plain => {
+                    if dir.z >= 0.0 { self.settings.sky.luminance_towards(dir) } else { ground }
+                }
+                None => self.outside(centre, dir).1,
+            };
+            e += w * lum;
+        };
+        for a in &self.apertures {
+            self.through(a, point, n, occluders, &mut add);
+        }
+        e
     }
 
-    fn through(&self, a: &Aperture, p: DVec3, n: DVec3, occ: Option<&Occluders>) -> f64 {
+    /// The light through the openings at `point` on a surface facing `normal`, split for a
+    /// sky made of the nodes of `basis`: per unit luminance of each node, and per unit
+    /// luminance of the ground. Buildings outside reflect the sky and the ground evenly;
+    /// closed blinds are left out.
+    pub fn direct_basis(&self, point: DVec3, normal: DVec3, occluders: Option<&Occluders>, basis: &crate::sky::SkyBasis) -> (Vec<f64>, f64) {
+        let n = normal.normalize_or_zero();
+        let mut nodes = vec![0.0; crate::sky::NODES];
+        let mut ground = 0.0;
+        let mut add = |a: &Aperture, centre: DVec3, dir: DVec3, w: f64| {
+            if a.closed.is_some() {
+                return;
+            }
+            match self.hit_outside(centre, dir) {
+                Hit::Shade => {}
+                Hit::Sky => {
+                    for (k, x) in basis.weights(dir) {
+                        nodes[k] += w * x;
+                    }
+                }
+                Hit::Ground => ground += w,
+                Hit::Obstruction(k, face) => {
+                    // ρ/π times the light on the face: the sky in front of it, and for a wall half of the ground.
+                    let rho = self.obstructions[k].reflectance.clamp(0.0, 1.0);
+                    let (sky, g) = if face.z > 0.5 { (basis.horizontal().to_vec(), 0.0) } else { (basis.vertical(face), PI / 2.0) };
+                    for (node, s) in nodes.iter_mut().zip(sky) {
+                        *node += w * rho / PI * s;
+                    }
+                    ground += w * rho / PI * g;
+                }
+            }
+        };
+        for a in &self.apertures {
+            self.through(a, point, n, occluders, &mut add);
+        }
+        (nodes, ground)
+    }
+
+    /// What a ray leaving an opening meets first, with the face's normal for a building.
+    fn hit_outside(&self, from: DVec3, d: DVec3) -> Hit {
+        let obstruction = self.first_obstruction(from, d);
+        if let Some(t) = self.first_shade(from, d)
+            && obstruction.is_none_or(|(_, to, _)| t < to)
+        {
+            return Hit::Shade;
+        }
+        match obstruction {
+            Some((k, _, n)) => Hit::Obstruction(k, n),
+            None if d.z >= 0.0 => Hit::Sky,
+            None => Hit::Ground,
+        }
+    }
+
+    /// Light on the outer face of opening `source` split as in [`Self::direct_basis`].
+    pub fn outside_basis(&self, source: usize, basis: &crate::sky::SkyBasis) -> (Vec<f64>, f64) {
+        const NA: usize = 12;
+        const NB: usize = 24;
+        let mut nodes = vec![0.0; crate::sky::NODES];
+        let mut ground = 0.0;
+        let Some(a) = self.apertures.iter().find(|a| a.source == source) else { return (nodes, ground) };
+        let (pts, out) = Self::outer_points(a);
+        let t1 = if out.z.abs() < 0.9 { DVec3::Z.cross(out).normalize() } else { DVec3::X.cross(out).normalize() };
+        let t2 = out.cross(t1);
+        let w = PI / (pts.len() * NA * NB) as f64;
+        for q in &pts {
+            for i in 0..NA {
+                for j in 0..NB {
+                    let (u1, u2) = ((i as f64 + 0.5) / NA as f64, (j as f64 + 0.5) / NB as f64);
+                    let (r, phi) = (u1.sqrt(), 2.0 * PI * u2);
+                    let d = (t1 * (r * phi.cos()) + t2 * (r * phi.sin()) + out * (1.0 - u1).sqrt()).normalize();
+                    match self.hit_outside(*q, d) {
+                        Hit::Shade => {}
+                        Hit::Sky => {
+                            for (k, x) in basis.weights(d) {
+                                nodes[k] += w * x;
+                            }
+                        }
+                        Hit::Ground => ground += w,
+                        Hit::Obstruction(k, face) => {
+                            let rho = self.obstructions[k].reflectance.clamp(0.0, 1.0);
+                            let (sky, g) = if face.z > 0.5 { (basis.horizontal().to_vec(), 0.0) } else { (basis.vertical(face), PI / 2.0) };
+                            for (node, s) in nodes.iter_mut().zip(sky) {
+                                *node += w * rho / PI * s;
+                            }
+                            ground += w * rho / PI * g;
+                        }
+                    }
+                }
+            }
+        }
+        (nodes, ground)
+    }
+
+    fn through(&self, a: &Aperture, p: DVec3, n: DVec3, occ: Option<&Occluders>, add: &mut dyn FnMut(&Aperture, DVec3, DVec3, f64)) {
         // Points on or outside the opening's plane see nothing through it.
         if (p - a.origin).dot(a.normal) <= 1e-9 {
-            return 0.0;
+            return;
         }
         // The part seen through the outer face too: (s, t) ranges of the inner face.
         let seen = if a.closed.is_some() { Some(((0.0, 1.0), (0.0, 1.0))) } else { a.visible(p) };
-        let Some(((su0, su1), (tv0, tv1))) = seen else { return 0.0 };
+        let Some(((su0, su1), (tv0, tv1))) = seen else { return };
         // Distance to the rectangle, for choosing the cell size.
         let (s, t) = a.param(p - a.origin);
         let (s, t) = (s.clamp(su0, su1), t.clamp(tv0, tv1));
@@ -551,8 +724,6 @@ impl Daylight {
                 ranges = vec![(su0, h), (h, su1)];
             }
         }
-        let ground = self.settings.ground_luminance();
-        let mut e = 0.0;
         for (u0, u1) in ranges {
             let nu = cells(a.u.length() * (u1 - u0));
             for i in 0..nu {
@@ -570,35 +741,35 @@ impl Daylight {
                             let c = geometry::clip_convex(&ccw, part);
                             if c.len() >= 3 {
                                 let q: Vec<DVec3> = c.iter().map(|&v| lift(v)).collect();
-                                e += self.cell(a, p, n, &q, ground, occ);
+                                self.cell(a, p, n, &q, occ, add);
                             }
                         }
                         continue;
                     }
-                    e += self.cell(a, p, n, &poly, ground, occ);
+                    self.cell(a, p, n, &poly, occ, add);
                 }
             }
         }
-        e
     }
 
-    /// π · L · τ · F for one cell, F its configuration factor from the point. With
-    /// obstructions outside, a cell whose corners see different things is split.
-    fn cell(&self, a: &Aperture, p: DVec3, n: DVec3, poly: &[DVec3], ground: f64, occ: Option<&Occluders>) -> f64 {
+    /// One cell: `add` gets π·τ·F (π·F through closed blinds), F being its configuration
+    /// factor from the point, with the direction to its centre. With obstructions or shading
+    /// outside, a cell whose corners see different things is split.
+    fn cell(&self, a: &Aperture, p: DVec3, n: DVec3, poly: &[DVec3], occ: Option<&Occluders>, add: &mut dyn FnMut(&Aperture, DVec3, DVec3, f64)) {
         if (self.obstructions.is_empty() && self.shades.is_empty()) || a.closed.is_some() {
-            return self.cell_once(a, p, n, poly, ground, occ);
+            return self.cell_once(a, p, n, poly, occ, add);
         }
-        self.cell_split(a, p, n, poly, ground, occ, 5)
+        self.cell_split(a, p, n, poly, occ, 5, add)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn cell_split(&self, a: &Aperture, p: DVec3, n: DVec3, poly: &[DVec3], ground: f64, occ: Option<&Occluders>, depth: u32) -> f64 {
+    fn cell_split(&self, a: &Aperture, p: DVec3, n: DVec3, poly: &[DVec3], occ: Option<&Occluders>, depth: u32, add: &mut dyn FnMut(&Aperture, DVec3, DVec3, f64)) {
         let centre = poly.iter().copied().sum::<DVec3>() / poly.len() as f64;
         let seen = |q: DVec3| self.outside(q, (q - p).normalize()).0;
         let first = seen(centre);
         // Corners nudged just inside, so a fin standing on the window's edge counts there.
         if depth == 0 || poly.iter().all(|&q| seen(q + (centre - q) * 1e-6) == first) {
-            return self.cell_once(a, p, n, poly, ground, occ);
+            return self.cell_once(a, p, n, poly, occ, add);
         }
         let mid = |x: DVec3, y: DVec3| (x + y) * 0.5;
         let mut pieces: Vec<Vec<DVec3>> = Vec::new();
@@ -614,33 +785,30 @@ impl Daylight {
                 pieces.extend([vec![x, xy, cx], vec![xy, y, yc], vec![cx, yc, centre], vec![xy, yc, cx]]);
             }
         }
-        pieces.iter().map(|q| self.cell_split(a, p, n, q, ground, occ, depth - 1)).sum()
+        for q in &pieces {
+            self.cell_split(a, p, n, q, occ, depth - 1, add);
+        }
     }
 
-    fn cell_once(&self, a: &Aperture, p: DVec3, n: DVec3, poly: &[DVec3], ground: f64, occ: Option<&Occluders>) -> f64 {
+    fn cell_once(&self, a: &Aperture, p: DVec3, n: DVec3, poly: &[DVec3], occ: Option<&Occluders>, add: &mut dyn FnMut(&Aperture, DVec3, DVec3, f64)) {
         let f = form_factor_point_to_polygon(p, n, poly);
         if f <= 0.0 {
-            return 0.0;
+            return;
         }
         let centre = poly.iter().copied().sum::<DVec3>() / poly.len() as f64;
         if occ.is_some_and(|o| o.blocked(p, centre + a.normal * 1e-6)) {
-            return 0.0;
-        }
-        if let Some(l) = a.closed {
-            return PI * l * f;
+            return;
         }
         let dir = (centre - p).normalize();
-        let lum = if self.obstructions.is_empty() && self.shades.is_empty() {
-            if dir.z >= 0.0 { self.settings.sky.luminance(dir.z) } else { ground }
-        } else {
-            self.outside(centre, dir).1
-        };
+        if a.closed.is_some() {
+            return add(a, centre, dir, PI * f);
+        }
         let tau = if a.glazed {
             a.transmittance * glazing_angle_factor(dir.dot(-a.normal))
         } else {
             a.transmittance
         };
-        PI * lum * tau * f
+        add(a, centre, dir, PI * tau * f);
     }
 }
 

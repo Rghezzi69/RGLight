@@ -350,10 +350,12 @@ const OUTDOOR: f64 = 100.0;
 
 /// Sky luminance written out independently of the library: uniform L = E/π;
 /// CIE overcast L = Lz (1 + 2 sin γ)/3 with E_h = 7π Lz / 9.
-fn sky_luminance(sky: Sky, sin_alt: f64) -> f64 {
+fn sky_luminance(sky: Sky, dir: DVec3) -> f64 {
     match sky {
         Sky::Uniform => OUTDOOR / PI,
-        Sky::CieOvercast => OUTDOOR * 9.0 / (7.0 * PI) * (1.0 + 2.0 * sin_alt) / 3.0,
+        Sky::CieOvercast => OUTDOOR * 9.0 / (7.0 * PI) * (1.0 + 2.0 * dir.z) / 3.0,
+        // The distribution's own formula; its scale is checked on its own in TC22.
+        Sky::General { distribution, scale, .. } => scale * distribution.relative(dir),
     }
 }
 
@@ -383,7 +385,7 @@ fn brute_force_opening(
             let dir = d / d2.sqrt();
             let (cos_r, cos_w) = (dir.dot(n), -dir.dot(nw));
             if cos_r > 0.0 && cos_w > 0.0 {
-                let l = if dir.z >= 0.0 { sky_luminance(sky, dir.z) } else { ground };
+                let l = if dir.z >= 0.0 { sky_luminance(sky, dir) } else { ground };
                 e += l * tau(cos_w) * cos_r * cos_w / d2 * da;
             }
         }
@@ -444,6 +446,7 @@ fn tc6_roof_opening_unglazed() {
                 // Sky luminance E/π times π · F gives 100 · F.
                 Sky::Uniform => OUTDOOR * parallel_rectangle_factor(2.0 - x, 4.0 - x, 1.5 - y, 2.5 - y, 3.0 - z),
                 Sky::CieOvercast => roof_brute(sky, |_| 1.0, p),
+                Sky::General { .. } => unreachable!("the analytical cases use the symmetric skies"),
             };
             t.add(format!("{sky:?} at ({x}, {y}, {z})"), reference, d.direct_at(p, DVec3::Z, None));
         }
@@ -508,6 +511,7 @@ fn tc9_facade_opening_unglazed() {
                     OUTDOOR * (f(3.0 - x, 2.2) - f(3.0 - x, 1.0) - f(1.0 - x, 2.2) + f(1.0 - x, 1.0))
                 }
                 Sky::CieOvercast => facade_brute(sky, g, |_| 1.0, p, DVec3::Z),
+                Sky::General { .. } => unreachable!("the analytical cases use the symmetric skies"),
             };
             t.add(format!("{sky:?}, floor ({x}, {y})"), reference, d.direct_at(p, DVec3::Z, None));
         }
@@ -521,6 +525,7 @@ fn tc9_facade_opening_unglazed() {
                     OUTDOOR * (above + g * below)
                 }
                 Sky::CieOvercast => facade_brute(sky, g, |_| 1.0, p, -DVec3::Y),
+                Sky::General { .. } => unreachable!("the analytical cases use the symmetric skies"),
             };
             t.add(format!("{sky:?}, vertical ({x}, {y}, 1.6)"), reference, d.direct_at(p, -DVec3::Y, None));
         }
@@ -712,7 +717,7 @@ fn brute_force_reveal(origin: DVec3, u: DVec3, v: DVec3, nw: DVec3, depth: f64, 
             let q = s + dir * (depth / cos_w) - outer;
             let (a, b) = (q.dot(u) / u.length_squared(), q.dot(v) / v.length_squared());
             if (0.0..=1.0).contains(&a) && (0.0..=1.0).contains(&b) {
-                let l = if dir.z >= 0.0 { sky_luminance(sky, dir.z) } else { ground };
+                let l = if dir.z >= 0.0 { sky_luminance(sky, dir) } else { ground };
                 e += l * cos_r * cos_w / d2 * da;
             }
         }
@@ -891,7 +896,7 @@ impl Block {
 fn vertical_sky(sky: Sky) -> f64 {
     let k = 200_000;
     let da = PI / 2.0 / k as f64;
-    (0..k).map(|i| (i as f64 + 0.5) * da).map(|a| 2.0 * sky_luminance(sky, a.sin()) * a.cos().powi(2) * da).sum()
+    (0..k).map(|i| (i as f64 + 0.5) * da).map(|a| 2.0 * sky_luminance(sky, DVec3::new(a.cos(), 0.0, a.sin())) * a.cos().powi(2) * da).sum()
 }
 
 /// Brute force over the window of the façade room as in TC9, with the block outside:
@@ -918,7 +923,7 @@ fn brute_force_obstructed(sky: Sky, g: f64, block: Block, rho: f64, p: DVec3, n:
             let l = match block.hit(s, dir) {
                 Some((_, f)) if f.z > 0.5 => roof,
                 Some(_) => wall,
-                None if dir.z >= 0.0 => sky_luminance(sky, dir.z),
+                None if dir.z >= 0.0 => sky_luminance(sky, dir),
                 None => ground,
             };
             e += l * cos_r * cos_w / d2 * da;
@@ -1103,10 +1108,10 @@ fn tc19_light_between_rooms() {
 /// each day's length 2·acos(−tan φ tan δ)/15° (TC18), at the equator and at 50° N, and the
 /// winter half of the year (21 September to 21 March); a window facing east on the equator
 /// sees the sun every morning, for half of the year's daylight. One hour of the year, built
-/// from daylight coefficients (sky, ground and the sun's patch of sky, each solved once), must
-/// equal the full calculation of that moment, for a sunny hour (uniform sky) and an overcast
-/// one. Daylight autonomy under a sky that never changes is 100 % exactly where the daylight
-/// factor times the sky's illuminance reaches the target, and 0 elsewhere.
+/// from daylight coefficients (each node of the sky grid, the ground and the sun's patch of
+/// sky, each solved once), must equal the full calculation of that moment under the same Perez
+/// sky, for a sunny, a hazy and an overcast hour. With no sun all year, daylight autonomy is
+/// 100 % where every sampled hour of the full calculation reaches the target, and 0 where none does.
 #[test]
 fn tc20_a_year_of_daylight() {
     use calc::annual::{self, HourSky, Site, Weather, WeatherHour, YearSettings};
@@ -1150,10 +1155,12 @@ fn tc20_a_year_of_daylight() {
         (DVec3::new(2.0, 3.0, 1.2), DVec3::new(0.0, -1.0, 0.0)),
     ];
     let sun = DVec3::new(0.3, -0.8, 0.5).normalize();
-    for (name, hour, sky) in [
-        ("sunny hour", HourSky { sun: Some(sun), direct_normal: 60000.0, diffuse_horizontal: 20000.0, sunshine: true }, Sky::Uniform),
-        ("overcast hour", HourSky { sun: Some(sun), direct_normal: 0.0, diffuse_horizontal: 15000.0, sunshine: false }, Sky::CieOvercast),
+    for (name, hour) in [
+        ("sunny hour", HourSky { sun: Some(sun), direct_normal: 60000.0, diffuse_horizontal: 20000.0, sunshine: true }),
+        ("hazy hour", HourSky { sun: Some(sun), direct_normal: 25000.0, diffuse_horizontal: 30000.0, sunshine: true }),
+        ("overcast hour", HourSky { sun: Some(sun), direct_normal: 0.0, diffuse_horizontal: 15000.0, sunshine: false }),
     ] {
+        let sky = Sky::perez(sun, hour.direct_normal, hour.diffuse_horizontal);
         let coeffs = annual::Coefficients::new(&scene, &prepared, points.clone(), false, &[hour], 0.2, 1e-7);
         let moment = daylight::Moment { sun: hour.sun, direct_normal: hour.direct_normal, diffuse_horizontal: hour.diffuse_horizontal, sky, ground_reflectance: 0.2 };
         let full = daylight::solve_moment(&scene, &prepared, moment, 1e-7);
@@ -1186,22 +1193,40 @@ fn tc20_a_year_of_daylight() {
         min_altitude_deg: 0.0,
     };
     let year = annual::compute(&scene, &prepared, grid.clone(), grid.len(), false, &settings, Some(&weather), 1e-7);
-    let df = daylight::solve(&scene, &prepared, DaylightSettings { sky: Sky::CieOvercast, ground_reflectance: 0.2 }, 1e-7);
+    // Every hour's sky has no sun: the Perez overcast sky, which changes a little with the
+    // sun's height. Counted here hour by hour from the full calculation of a few moments.
+    let skies = annual::hour_skies(&settings.site, &weather);
+    let occupied: Vec<usize> = (0..skies.len()).filter(|&h| { let m = weather.hours[h].hour as f64 - 0.5; (8.0..18.0).contains(&m) }).collect();
+    let sample: Vec<usize> = occupied.iter().copied().step_by(97).collect();
+    let full: Vec<Vec<f64>> = sample
+        .iter()
+        .map(|&h| {
+            let s = skies[h];
+            let sky = match s.sun { Some(sun) => Sky::perez(sun, 0.0, e0), None => Sky::cie(1, DVec3::Z) };
+            let m = daylight::Moment { sun: s.sun, direct_normal: 0.0, diffuse_horizontal: e0, sky, ground_reflectance: 0.2 };
+            let sol = daylight::solve_moment(&scene, &prepared, m, 1e-7);
+            grid.iter().map(|&(p, n)| sol.lux_at(p, n)).collect()
+        })
+        .collect();
     let (mut agree, mut counted, mut lit) = (0, 0, 0);
-    for (k, &(p, n)) in grid.iter().enumerate() {
-        let e = df.df_at(p, n) / 100.0 * e0;
-        if (e / 300.0 - 1.0).abs() < 0.01 {
+    for (k, y) in year.points.iter().enumerate() {
+        // Points whose light stays clearly on one side of the target in the sampled hours.
+        let (lo, hi) = full.iter().map(|v| v[k]).fold((f64::MAX, 0.0f64), |(a, b), x| (a.min(x), b.max(x)));
+        if lo < 300.0 * 1.03 && hi > 300.0 * 0.97 {
             continue;
         }
         counted += 1;
-        lit += usize::from(e >= 300.0);
-        agree += usize::from((year.points[k].autonomy == 1.0) == (e >= 300.0) && (year.points[k].autonomy == 0.0 || year.points[k].autonomy == 1.0));
+        let above = lo >= 300.0;
+        lit += usize::from(above);
+        agree += usize::from(if above { y.autonomy > 0.97 } else { y.autonomy < 0.03 });
     }
     assert!(lit > 0 && lit < counted, "the target splits the room: {lit} of {counted}");
-    t.add("daylight autonomy under a steady sky (points agreeing)", counted as f64, agree as f64);
+    t.add("daylight autonomy under a sunless sky (points agreeing)", counted as f64, agree as f64);
     assert_eq!(year.weather.as_ref().unwrap().occupied_hours, 3650);
     let worst = t.finish();
-    assert!(worst < 0.01, "worst error {:.3} %", worst * 100.0);
+    // The sky between the nodes of the sky grid is interpolated, which smooths the bright
+    // patch round a clear sun: up to 3 %, as for the sun's reflected light (TC20b).
+    assert!(worst < 0.03, "worst error {:.3} %", worst * 100.0);
 }
 
 /// The sun's light reflected inside the room is found for the sun at the middle of its
@@ -1223,7 +1248,7 @@ fn tc20b_reflected_sun_by_patch_of_sky() {
         .collect();
     let coeffs = annual::Coefficients::new(&scene, &prepared, points.clone(), false, &skies, 0.2, 1e-7);
     for (h, sky) in skies.iter().enumerate() {
-        let moment = daylight::Moment { sun: sky.sun, direct_normal: sky.direct_normal, diffuse_horizontal: sky.diffuse_horizontal, sky: Sky::Uniform, ground_reflectance: 0.2 };
+        let moment = daylight::Moment { sun: sky.sun, direct_normal: sky.direct_normal, diffuse_horizontal: sky.diffuse_horizontal, sky: Sky::perez(sky.sun.unwrap(), sky.direct_normal, sky.diffuse_horizontal), ground_reflectance: 0.2 };
         let full = daylight::solve_moment(&scene, &prepared, moment, 1e-7);
         for (i, &(p, n)) in points.iter().enumerate() {
             t.add(format!("{:02}:{:02}, point {}", h / 6, h % 6 * 10, i + 1), full.lux_at(p, n), coeffs.lux(i, sky).0);
@@ -1303,7 +1328,7 @@ fn tc21_shading_and_blinds() {
                     let dir = dv / d2.sqrt();
                     let (cos_r, cos_w) = (dir.dot(n), dir.dot(-DVec3::Y));
                     if cos_r > 0.0 && cos_w > 0.0 && !hits_shading(s, dir) {
-                        let l = if dir.z >= 0.0 { sky_luminance(sky, dir.z) } else { 0.2 * OUTDOOR / PI };
+                        let l = if dir.z >= 0.0 { sky_luminance(sky, dir) } else { 0.2 * OUTDOOR / PI };
                         e += l * cos_r * cos_w / d2 * da;
                     }
                 }
@@ -1365,10 +1390,11 @@ fn tc21_shading_and_blinds() {
     let prepared = radiosity::prepare(&scene);
     let plane: Vec<(DVec3, DVec3)> = (0..6).flat_map(|i| (0..5).map(move |j| (DVec3::new(0.5 + i as f64, 0.5 + j as f64, 0.8), DVec3::Z))).collect();
     let sun = DVec3::new(0.3, -0.8, 0.5).normalize();
-    for (name, hour, sky) in [
-        ("sunny hour", HourSky { sun: Some(sun), direct_normal: 60000.0, diffuse_horizontal: 20000.0, sunshine: true }, Sky::Uniform),
-        ("overcast hour", HourSky { sun: Some(sun), direct_normal: 0.0, diffuse_horizontal: 15000.0, sunshine: false }, Sky::CieOvercast),
+    for (name, hour) in [
+        ("sunny hour", HourSky { sun: Some(sun), direct_normal: 60000.0, diffuse_horizontal: 20000.0, sunshine: true }),
+        ("overcast hour", HourSky { sun: Some(sun), direct_normal: 0.0, diffuse_horizontal: 15000.0, sunshine: false }),
     ] {
+        let sky = Sky::perez(sun, hour.direct_normal, hour.diffuse_horizontal);
         let model = annual::Model::new(&scene, &prepared, plane.clone(), false, &[hour], 0.2, 1e-7);
         let moment = daylight::Moment { sun: hour.sun, direct_normal: hour.direct_normal, diffuse_horizontal: hour.diffuse_horizontal, sky, ground_reflectance: 0.2 };
         let by_rule = daylight::moment_blinds(&scene, &prepared, moment, &plane);
@@ -1383,6 +1409,78 @@ fn tc21_shading_and_blinds() {
         for i in [0, 7, 14, 29] {
             let (p, n) = plane[i];
             t.add(format!("{name}, blinds {by_rule:?}, point {}", i + 1), full.lux_at(p, n), model.lux(i, &hour, &closed).0);
+        }
+    }
+    let worst = t.finish();
+    assert!(worst < 0.01, "worst error {:.3} %", worst * 100.0);
+}
+
+/// Sky direction from zenith angle and azimuth (degrees, azimuth from the x axis).
+fn zenith_azimuth(z: f64, az: f64) -> DVec3 {
+    let (z, az) = (z.to_radians(), az.to_radians());
+    DVec3::new(z.sin() * az.cos(), z.sin() * az.sin(), z.cos())
+}
+
+/// Illuminance from the sky on a plane facing `n`, by a fine sum over the sky: 720 × 1440
+/// directions, finer than the 90 × 180 the program uses.
+fn sky_illuminance_brute(sky: Sky, n: DVec3) -> f64 {
+    let (na, nz) = (720, 1440);
+    let (da, dz) = (PI / 2.0 / na as f64, 2.0 * PI / nz as f64);
+    let mut e = 0.0;
+    for i in 0..na {
+        let alt = (i as f64 + 0.5) * da;
+        for j in 0..nz {
+            let az = (j as f64 + 0.5) * dz;
+            let d = DVec3::new(alt.cos() * az.cos(), alt.cos() * az.sin(), alt.sin());
+            let c = d.dot(n);
+            if c > 0.0 {
+                e += sky_luminance(sky, d) * c * alt.cos() * da * dz;
+            }
+        }
+    }
+    e
+}
+
+/// CIE standard general skies (ISO 15469 / CIE S 011) and the Perez all-weather sky. The
+/// relative luminance L/Lz against the published examples (Z = 45°, α = 180°, sun at
+/// Zs = 30°, αs = 0°); each sky scaled to give exactly the outdoor illuminance on a
+/// horizontal plane, and its stored illuminance on vertical planes, both against a sum over
+/// 1 million directions; then the sky component through a rooflight and a window, against
+/// brute force over the opening, for a clear sky (type 12) and Perez skies.
+#[test]
+fn tc22_general_skies() {
+    let mut t = Table::new("TC22 CIE standard general skies and the Perez sky");
+    for (kind, expected) in [(1, 0.8325846), (12, 0.4544524)] {
+        let d = calc::sky::Distribution::cie(kind, zenith_azimuth(30.0, 0.0));
+        t.add(format!("type {kind}: L/Lz at Z 45°, α 180° (sun Z 30°)"), expected, d.relative(zenith_azimuth(45.0, 180.0)) / d.relative(DVec3::Z));
+    }
+    let sun = zenith_azimuth(40.0, 250.0);
+    let skies = [
+        ("CIE type 1, overcast", Sky::cie(1, sun)),
+        ("CIE type 7, partly cloudy", Sky::cie(7, sun)),
+        ("CIE type 12, clear", Sky::cie(12, sun)),
+        ("Perez, clear", Sky::perez(sun, 75000.0, 12000.0)),
+        ("Perez, hazy", Sky::perez(sun, 25000.0, 30000.0)),
+    ];
+    for (name, sky) in skies {
+        t.add(format!("{name}: horizontal illuminance"), sky_illuminance_brute(sky, DVec3::Z), OUTDOOR);
+        for az in [0.0f64, 90.0, 250.0] {
+            let n = DVec3::new(az.to_radians().cos(), az.to_radians().sin(), 0.0);
+            t.add(format!("{name}: vertical facing {az}°"), sky_illuminance_brute(sky, n), sky.vertical_illuminance_facing(n));
+        }
+    }
+    // The window faces -y (azimuth 270°), so the sun at 250° is in front of it.
+    for (name, sky) in [("CIE type 12", Sky::cie(12, sun)), ("Perez, clear", Sky::perez(sun, 75000.0, 12000.0)), ("Perez, hazy", Sky::perez(sun, 25000.0, 30000.0))] {
+        let settings = DaylightSettings { sky, ground_reflectance: 0.0 };
+        let roof = Daylight::new(&roof_scene(1.0, false), settings);
+        for (x, y, z) in [(3.0, 2.0, 0.0), (1.0, 0.5, 0.0)] {
+            let p = DVec3::new(x, y, z);
+            t.add(format!("{name}, rooflight, ({x}, {y}, {z})"), roof_brute(sky, |_| 1.0, p), roof.direct_at(p, DVec3::Z, None));
+        }
+        let facade = Daylight::new(&facade_scene(1.0, false), settings);
+        for (x, y, z, n) in [(2.0, 1.0, 0.85, DVec3::Z), (4.5, 3.0, 0.85, DVec3::Z), (2.0, 2.0, 1.6, -DVec3::Y)] {
+            let p = DVec3::new(x, y, z);
+            t.add(format!("{name}, window, ({x}, {y}, {z})"), facade_brute(sky, 0.0, |_| 1.0, p, n), facade.direct_at(p, n, None));
         }
     }
     let worst = t.finish();
