@@ -44,7 +44,8 @@ pub fn luminaires(room: &Room, groups: &[LuminaireGroup], outline: &[DVec2], lib
             out.luminaires.push(LuminaireInstance {
                 rotation_deg: g.rotation_of(pi),
                 tilt_deg: g.tilt_deg,
-                dimming: g.dimming,
+                // Non-maintained emergency luminaires are dark in normal use.
+                dimming: if g.emergency == crate::emergency::EmergencyMode::NonMaintained { 0.0 } else { g.dimming },
                 // On the ceiling: square to it, so a slope tilts the luminaire with it.
                 mount: if g.on_ceiling { glam::DQuat::from_rotation_arc(DVec3::NEG_Z, ceiling.normal_at(p)) } else { glam::DQuat::IDENTITY },
                 ..LuminaireInstance::new(entry.photometry.clone(), p.extend(z))

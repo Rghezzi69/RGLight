@@ -48,6 +48,8 @@ pub struct CalcArea {
     pub task: Option<String>,
     /// Task areas: also calculate the immediate surrounding band.
     pub surrounding: bool,
+    /// A high-risk task area for emergency lighting (EN 1838).
+    pub high_risk: bool,
     pub surrounding_width: f64,
 }
 
@@ -68,6 +70,7 @@ impl Default for CalcArea {
             task: None,
             surrounding: true,
             surrounding_width: 0.5,
+            high_risk: false,
         }
     }
 }
@@ -331,6 +334,10 @@ pub fn areas_panel(
                             egui::DragValue::new(&mut a.surrounding_width).range(0.1..=5.0).speed(0.05).suffix(" m"),
                         );
                     });
+                    ui.end_row();
+                    ui.label("Emergency");
+                    ui.checkbox(&mut a.high_risk, "High-risk task")
+                        .on_hover_text("EN 1838: in an emergency, at least 10 % of the task's illuminance and 15 lx, uniformity 0.1");
                     ui.end_row();
                 }
             });

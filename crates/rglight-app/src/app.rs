@@ -65,6 +65,8 @@ pub struct Room {
     pub openings: Vec<crate::openings::OpeningItem>,
     /// Buildings and walls outside, hiding the sky and the sun.
     pub obstructions: Vec<crate::obstructions::ObstructionItem>,
+    /// Emergency escape lighting: routes, safety equipment and the checks wanted.
+    pub emergency: crate::emergency::EmergencyInputs,
     pub daylight: crate::openings::DaylightInputs,
     /// Place, date and time for sunlight.
     pub sun: crate::sunlight::SunInputs,
@@ -109,6 +111,7 @@ impl Default for Room {
             areas: Vec::new(),
             openings: Vec::new(),
             obstructions: Vec::new(),
+            emergency: crate::emergency::EmergencyInputs::default(),
             daylight: crate::openings::DaylightInputs::default(),
             sun: crate::sunlight::SunInputs::default(),
             slope: crate::room::CeilingSlope::default(),
@@ -148,6 +151,8 @@ pub enum Layer {
     Autonomy,
     /// Hours of direct sun over a year (h).
     SunYear,
+    /// Direct light from the emergency luminaires on the floor (lx).
+    Emergency,
 }
 
 impl Layer {
@@ -160,7 +165,7 @@ impl Layer {
     }
 
     pub fn decimals(self) -> usize {
-        if matches!(self, Layer::DaylightFactor | Layer::SunHours) { 1 } else { 0 }
+        if matches!(self, Layer::DaylightFactor | Layer::SunHours | Layer::Emergency) { 1 } else { 0 }
     }
 
     /// Decimal places for values up to `max`: two more for small values (such as the daylight
@@ -197,6 +202,8 @@ pub enum PlanTool {
     Openings,
     /// Take the room outline from the floor plan: click inside an outline, or click corners.
     Trace,
+    /// Draw escape routes: click along the middle of the route, Enter to finish.
+    Routes,
 }
 
 /// Averages over the room surfaces, maintained (lux).
@@ -264,6 +271,10 @@ pub struct RGLightApp {
     /// Daylight reaches the room: through its own windows or rooflights, or through doors
     /// from other rooms' windows.
     pub daylight_in: bool,
+    /// The emergency lighting check, when the room asks for it.
+    pub emergency: Option<crate::emergency::EmergencyResults>,
+    /// The escape route being drawn on the plan.
+    pub route_draft: Vec<DVec2>,
     /// Prepared scenes of the other rooms of the floor, by room index.
     floor_cache: std::collections::HashMap<usize, (Scene, Arc<Prepared>)>,
     /// Clock time while the sun is played through the day (not saved, not undone).
@@ -387,6 +398,8 @@ impl RGLightApp {
             unmatched_doors: Vec::new(),
             joined_doors: 0,
             daylight_in: false,
+            emergency: None,
+            route_draft: Vec::new(),
             sun_play: None,
             sun_play_last: 0.0,
             layer: Layer::Electric,
@@ -1252,6 +1265,21 @@ impl RGLightApp {
                 direct
             });
         }
+        // Emergency lighting: direct light only, so it needs no solve of its own.
+        if !only_time {
+            let occluders = scene.occluders();
+            self.emergency = crate::emergency::compute(crate::emergency::Inputs {
+                room,
+                outline: &outline,
+                groups: &self.groups,
+                library: &self.library,
+                furniture: &scene.furniture,
+                occluders: (!occluders.is_empty()).then_some(&occluders),
+                patches: prepared.as_ref().map(|p| p.patches.as_slice()),
+                requirement: crate::standards::task(&room.task).map_or(room.custom_requirement, |t| t.requirement),
+                spacing,
+            });
+        }
         self.outline = outline;
         self.calc_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.last_inputs = Some(inputs);
@@ -1348,6 +1376,15 @@ impl RGLightApp {
             Layer::SunHours => self.sun_hours.as_ref().map(|s| &s.grid),
             Layer::Autonomy => self.year.as_ref().and_then(|y| y.autonomy_grid.as_ref()),
             Layer::SunYear => self.year.as_ref().map(|y| &y.sun_grid),
+            Layer::Emergency => self.emergency.as_ref().map(|e| &e.floor),
+        }
+    }
+
+    /// The calculation grid a layer's values lie on: the emergency check has its own, on the floor.
+    pub fn layer_calc_grid(&self, layer: Layer) -> &calc::CalcGrid {
+        match (layer, &self.emergency) {
+            (Layer::Emergency, Some(e)) => &e.grid,
+            _ => &self.grid,
         }
     }
 
@@ -1359,6 +1396,7 @@ impl RGLightApp {
             Layer::SunHours if self.sun_hours.is_some() => Layer::SunHours,
             Layer::Autonomy if self.year.as_ref().is_some_and(|y| y.autonomy_grid.is_some()) => Layer::Autonomy,
             Layer::SunYear if self.year.is_some() => Layer::SunYear,
+            Layer::Emergency if self.emergency.is_some() => Layer::Emergency,
             _ => Layer::Electric,
         }
     }
@@ -1837,6 +1875,10 @@ impl RGLightApp {
         crate::areas::areas_panel(ui, &mut self.room.areas, &mut self.open_area, &self.room.furniture, centre, self.room.workplane);
 
         ui.separator();
+        ui.heading("Emergency lighting");
+        crate::emergency::panel(ui, self);
+
+        ui.separator();
         ui.heading("Luminaires in the room");
         let names: Vec<String> = self.library.iter().map(|e| e.photometry.display_name()).collect();
         let default_luminaire = self.selected.or((!self.library.is_empty()).then_some(0));
@@ -1978,7 +2020,7 @@ impl eframe::App for RGLightApp {
                 ui.selectable_value(&mut self.tab, Tab::Plan, "Plan");
                 ui.selectable_value(&mut self.tab, Tab::View3d, "3D");
                 ui.selectable_value(&mut self.tab, Tab::Results, "Results");
-                if (self.daylight.is_some() || self.sun.is_some()) && self.tab != Tab::Results {
+                if (self.daylight.is_some() || self.sun.is_some() || self.emergency.is_some()) && self.tab != Tab::Results {
                     ui.separator();
                     ui.label("Show");
                     ui.selectable_value(&mut self.layer, Layer::Electric, "Electric light");
@@ -1996,6 +2038,9 @@ impl eframe::App for RGLightApp {
                     }
                     if self.year.as_ref().is_some_and(|y| y.autonomy_grid.is_some()) {
                         ui.selectable_value(&mut self.layer, Layer::Autonomy, "Daylight autonomy");
+                    }
+                    if self.emergency.is_some() {
+                        ui.selectable_value(&mut self.layer, Layer::Emergency, "Emergency");
                     }
                 }
             });

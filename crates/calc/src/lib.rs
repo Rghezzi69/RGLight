@@ -7,6 +7,7 @@
 
 pub mod annual;
 pub mod sky;
+pub mod emergency;
 pub mod ceiling;
 pub mod daylight;
 pub mod floor;
@@ -272,7 +273,7 @@ pub fn direct_illuminance_with(
         .sum()
 }
 
-pub(crate) fn grid_values(grid: &CalcGrid, f: impl Fn(DVec3) -> f64 + Sync) -> GridResult {
+pub fn grid_values(grid: &CalcGrid, f: impl Fn(DVec3) -> f64 + Sync) -> GridResult {
     let values: Vec<f64> = (0..grid.nu * grid.nv)
         .into_par_iter()
         .map(|k| {

@@ -3,6 +3,7 @@
 
 mod app;
 mod areas;
+mod emergency;
 mod floor;
 mod groups;
 mod history;

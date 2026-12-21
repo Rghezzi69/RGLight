@@ -351,6 +351,10 @@ impl Builder {
             plan_page(r, app, Layer::SunYear);
             year_results(r, app);
         }
+        if app.emergency.is_some() {
+            plan_page(r, app, Layer::Emergency);
+            emergency_results(r, app);
+        }
         r.room = None;
         self.used.extend(app.groups.iter().filter(|g| g.enabled).filter_map(|g| g.luminaire));
         if app.room.interreflections {
@@ -732,6 +736,7 @@ fn plan_page(r: &mut Report, app: &RGLightApp, layer: Layer) {
         Layer::SunHours => "Plan: hours of direct sun on the workplane",
         Layer::Autonomy => "Plan: daylight autonomy on the workplane",
         Layer::SunYear => "Plan: hours of direct sun over a year",
+        Layer::Emergency => "Plan: emergency lighting on the floor",
     });
     let shown = app.layer_grid(layer);
     let (unit, decimals) = (layer.unit(), layer.decimals_up_to(shown.map_or(0.0, |r| r.stats.max)));
@@ -752,7 +757,7 @@ fn plan_page(r: &mut Report, app: &RGLightApp, layer: Layer) {
     r.path(poly(&app.outline), true, Some(Rgb(250, 250, 250)), None);
     let max_lux = shown.map_or(1.0, |res| res.stats.max.max(1e-9));
     if let Some(res) = shown {
-        let g = &app.grid;
+        let g = app.layer_calc_grid(layer);
         let (du, dv) = (g.u / g.nu as f64, g.v / g.nv as f64);
         let cell_pt = (du.length() as f32 * s).min(dv.length() as f32 * s);
         for j in 0..res.nv {
@@ -823,7 +828,28 @@ fn plan_page(r: &mut Report, app: &RGLightApp, layer: Layer) {
             r.path(vec![to(c[1]), to(c[3])], false, None, Some((glass, 0.5, false)));
         }
     }
-    for l in app.luminaires.iter().filter(|_| !daylight) {
+    let emergency_lit: Vec<calc::LuminaireInstance> = match &app.emergency {
+        Some(e) if layer == Layer::Emergency => e.luminaires.clone(),
+        _ => Vec::new(),
+    };
+    let symbols: &[calc::LuminaireInstance] = if layer == Layer::Emergency { &emergency_lit } else if daylight { &[] } else { &app.luminaires };
+    if layer == Layer::Emergency {
+        let green = Rgb(40, 160, 80);
+        for route in &app.room.emergency.routes {
+            let line: Vec<(f32, f32)> = route.line().iter().map(|&p| to(p)).collect();
+            if line.len() >= 2 {
+                r.path(line.clone(), false, None, Some((green, 1.6, false)));
+                r.text(line[0].0 + 3.0, line[0].1 - 3.0, 7.0, &route.name, green);
+            }
+        }
+        for sp in &app.room.emergency.points {
+            if let Some((p, n)) = sp.place(&app.outline) {
+                let c = to(p.truncate() + n.truncate() * (4.0 / s as f64));
+                r.rect(c.0 - 3.0, c.1 - 3.0, 6.0, 6.0, Some(green), None);
+            }
+        }
+    }
+    for l in symbols {
         match crate::plan::symbol_outline(l, 2.5 / s as f64) {
             Some(o) if (o.iter().map(|p| (*p - l.position.truncate()).length()).fold(0.0, f64::max) as f32 * s) > 3.0 => {
                 r.path(poly(&o), true, Some(Rgb(255, 255, 255)), Some((BLACK, 0.6, false)));
@@ -1120,6 +1146,36 @@ fn year_results(r: &mut Report, app: &RGLightApp) {
                   open. Sunlit faces of buildings outside are not included. \
                   BRE 209 asks that a main window get 25 % of the year's probable sunlight hours, 5 % of them in winter.";
     r.para(method, 8.0, GREY);
+}
+
+/// The EN 1838 checks, below the emergency plan.
+fn emergency_results(r: &mut Report, app: &RGLightApp) {
+    let Some(e) = &app.emergency else { return };
+    let rows: Vec<Vec<_>> = e
+        .checks
+        .iter()
+        .map(|c| vec![cell(c.what.clone()), cell(c.value.clone()), cell(c.required.clone()), cell(if c.ok { "met" } else { "not met" })])
+        .collect();
+    r.table(
+        &[col("EN 1838 check", 190.0, Align::Left), col("Achieved", 140.0, Align::Left), col("Required", 110.0, Align::Left), col("", 45.0, Align::Left)],
+        &rows,
+    );
+    let met = e.checks.iter().filter(|c| c.ok).count();
+    r.para(&format!("EN 1838: {met} of {} checks met.", e.checks.len()), 9.0, BLACK);
+    r.para(
+        &format!(
+            "Direct light from the emergency luminaires only, as EN 1838:2024 asks: light reflected by the room is left out. \
+             Each emergency luminaire gives its group's emergency output, times an emergency maintenance factor of {:.2}. \
+             Escape routes are checked on the floor across the middle of the route (a quarter of the width off each side up to \
+             2 m wide, 0.5 m off each side when wider), the open area on the floor 0.5 m clear of the walls, and safety \
+             equipment by the vertical illuminance at it. Glare is the largest intensity 60°–90° from the downward vertical, \
+             against the EN 1838 limit for the mounting height; the limits above 3 m were taken from secondary sources. \
+             Not checked: the minimum duration, the time to reach full light, colour rendering, and the escape signs.",
+            app.room.emergency.maintenance_factor
+        ),
+        8.5,
+        GREY,
+    );
 }
 
 fn sun_hours_results(r: &mut Report, app: &RGLightApp) {
@@ -1610,6 +1666,56 @@ mod tests {
         assert!(y.weather.as_ref().unwrap().blinds_closed.is_empty());
         assert!(sda_blinds <= y.sda.unwrap(), "sDA with blinds {sda_blinds} vs without {}", y.sda.unwrap());
         assert!((ase_blinds - y.ase.unwrap()).abs() < 1e-9, "ASE is with blinds open");
+    }
+
+    #[test]
+    fn emergency_lighting_is_checked_and_reported() {
+        use crate::emergency::{EmergencyMode, EscapeRoute, SafetyPoint};
+        use glam::DVec3;
+        let mut app = sample_app();
+        assert!(app.emergency.is_none(), "off until asked for");
+        app.room.emergency.enabled = true;
+        app.room.emergency.routes.push(EscapeRoute { points: vec![[0.5, 3.0], [7.5, 3.0]], ..Default::default() });
+        app.room.emergency.points.push(SafetyPoint { offset: 2.0, ..Default::default() });
+        app.room.areas[0].high_risk = true;
+        app.groups[0].emergency = EmergencyMode::Maintained;
+        app.groups[0].emergency_output = 0.1;
+        app.recalculate_now();
+        let e = app.emergency.as_ref().expect("emergency results");
+        // Open area, route, high-risk area, first aid point, glare.
+        assert_eq!(e.checks.len(), 5, "{:?}", e.checks);
+        assert_eq!(e.luminaires.len(), app.luminaires.len());
+        // Direct light at 10 % output and the 0.8 emergency maintenance factor, with the same shadows.
+        let sol = app.solution.as_ref().unwrap();
+        for p in [DVec3::new(4.0, 3.0, 1e-6), DVec3::new(1.0, 1.0, 1e-6)] {
+            let want = sol.direct_at(&app.luminaires, p, DVec3::Z) * 0.08;
+            assert!((e.at(p, DVec3::Z) - want).abs() <= 1e-9 * want.max(1.0), "{} vs {want}", e.at(p, DVec3::Z));
+        }
+        let route = e.routes[0].expect("route values");
+        assert!(route.min > 0.0 && route.max >= route.min);
+        let normal = app.result.as_ref().unwrap().stats.avg;
+        assert!(normal > 100.0);
+        // Non-maintained: dark in normal use, the same in an emergency.
+        app.groups[0].emergency = EmergencyMode::NonMaintained;
+        app.recalculate_now();
+        assert!(app.result.as_ref().unwrap().stats.avg < 1e-9, "normal lighting has no light left");
+        let e2 = app.emergency.as_ref().unwrap();
+        assert!((e2.routes[0].unwrap().min - route.min).abs() < 1e-9);
+        // A shown emergency layer uses the floor grid.
+        app.layer = Layer::Emergency;
+        assert_eq!(app.shown_layer(), Layer::Emergency);
+        assert!(app.layer_calc_grid(Layer::Emergency).origin.z.abs() < 1e-12);
+        let r = layout(&app, "Test project", "2026-12-21");
+        let all: Vec<String> = r.pages.iter().flatten().filter_map(|op| match op { Op::Text { text, .. } => Some(text.clone()), _ => None }).collect();
+        for needle in ["Plan: emergency lighting on the floor", "EN 1838 check", "Escape route: 7.0 m"] {
+            assert!(all.iter().any(|t| t.contains(needle)), "missing {needle}");
+        }
+        // Saved and opened again with the project.
+        let entry = crate::app::RoomEntry { name: "Room 1".into(), room: app.room.clone(), groups: app.groups.clone() };
+        let json = serde_json::to_string(&entry).unwrap();
+        assert!(json.contains("NonMaintained") && json.contains("high_risk"));
+        let back: crate::app::RoomEntry = serde_json::from_str(&json).unwrap();
+        assert!(back == entry);
     }
 
     #[test]

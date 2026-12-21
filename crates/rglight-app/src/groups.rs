@@ -56,6 +56,10 @@ pub struct LuminaireGroup {
     pub tilt_deg: f64,
     /// Light output multiplier, 0–1 (power is assumed to scale with it).
     pub dimming: f64,
+    /// Whether the luminaires light in an emergency (non-maintained: only then).
+    pub emergency: crate::emergency::EmergencyMode,
+    /// Share of the normal light output given in emergency operation, 0–1.
+    pub emergency_output: f64,
 }
 
 impl Default for LuminaireGroup {
@@ -75,6 +79,8 @@ impl Default for LuminaireGroup {
             rotation_deg: 0.0,
             tilt_deg: 0.0,
             dimming: 1.0,
+            emergency: crate::emergency::EmergencyMode::None,
+            emergency_output: 1.0,
         }
     }
 }
@@ -275,6 +281,25 @@ pub fn groups_panel(
                     g.dimming = percent / 100.0;
                 }
                 ui.end_row();
+                ui.label("Emergency");
+                egui::ComboBox::from_id_salt(("emergency_mode", k)).selected_text(g.emergency.name()).show_ui(ui, |ui| {
+                    for m in crate::emergency::EmergencyMode::ALL {
+                        ui.selectable_value(&mut g.emergency, m, m.name());
+                    }
+                });
+                ui.end_row();
+                if g.emergency != crate::emergency::EmergencyMode::None {
+                    ui.label("Emergency output");
+                    let mut percent = g.emergency_output * 100.0;
+                    if ui
+                        .add(egui::DragValue::new(&mut percent).range(1.0..=100.0).speed(0.5).suffix(" %").max_decimals(0))
+                        .on_hover_text("Share of the luminaire's normal light given on its battery or central supply")
+                        .changed()
+                    {
+                        g.emergency_output = percent / 100.0;
+                    }
+                    ui.end_row();
+                }
             });
             if !g.on_ceiling && g.mounting_height > cx.ceiling_top + 1e-9 {
                 ui.colored_label(Color32::from_rgb(230, 170, 40), "⚠ Above the ceiling: luminaires are placed at it");

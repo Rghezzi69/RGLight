@@ -363,7 +363,9 @@ fn build_mesh(app: &RGLightApp, sol: &RadiositySolution, view: &View3d, layer: L
 
     // Maintained illuminance per patch, and per shared corner for smooth shading.
     let hours = app.sun_hours.as_ref().filter(|h| layer == Layer::SunHours && h.patches.len() == sol.patches.len());
+    let emergency = app.emergency.as_ref().filter(|e| layer == Layer::Emergency && e.patches.len() == sol.patches.len());
     let lux: Vec<f64> = match (hours, year_patches(app, sol, layer)) {
+        _ if emergency.is_some() => emergency.map_or_else(Vec::new, |e| e.patches.clone()),
         (Some(h), _) => h.patches.clone(),
         (None, Some(v)) => v.to_vec(),
         (None, None) => (0..sol.patches.len()).map(|k| sol.illuminance(k) * mf).collect(),
@@ -477,7 +479,7 @@ fn build_mesh(app: &RGLightApp, sol: &RadiositySolution, view: &View3d, layer: L
     }
 
     if let Some(r) = workplane {
-        let g = &app.grid;
+        let g = app.layer_calc_grid(layer);
         let (du, dv) = (g.u / g.nu as f64, g.v / g.nv as f64);
         for j in 0..r.nv {
             for i in 0..r.nu {
@@ -754,6 +756,17 @@ pub fn view_3d(ui: &mut egui::Ui, app: &mut RGLightApp, frame: &eframe::Frame) {
                 ui.strong(&hit.what);
                 ui.label(RichText::new("lets daylight in").weak());
             });
+        } else if let Some(hit) = hit.as_ref().filter(|_| layer == Layer::Emergency)
+            && let Some(e) = &app.emergency
+        {
+            let v = e.at(hit.point + hit.normal * 1e-6, hit.normal);
+            resp.clone().on_hover_ui_at_pointer(|ui| {
+                ui.strong(&hit.what);
+                let p = hit.point;
+                ui.label(format!("x {:.2}  y {:.2}  z {:.2} m", p.x, p.y, p.z));
+                ui.label(RichText::new(format!("emergency {v:.2} lx")).monospace().strong());
+                ui.label(RichText::new("direct light from the emergency luminaires").weak().small());
+            });
         } else if let Some(hit) = hit.as_ref().filter(|_| layer == Layer::SunHours)
             && let Some(h) = &app.sun_hours
         {
@@ -943,7 +956,7 @@ fn pick(app: &RGLightApp, sol: &RadiositySolution, eye: DVec3, origin: DVec3, di
     if app.view3d.show_workplane
         && let Some(r) = shown_grid(app, layer)
     {
-        let g = &app.grid;
+        let g = app.layer_calc_grid(layer);
         if dir.z.abs() > 1e-12 {
             let t = (g.origin.z - origin.z) / dir.z;
             let q = origin + dir * t;

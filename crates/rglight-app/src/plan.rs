@@ -19,6 +19,9 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
         if app.room.underlay.is_some() {
             ui.selectable_value(&mut app.plan_tool, PlanTool::Trace, "Room from plan");
         }
+        if app.room.emergency.enabled {
+            ui.selectable_value(&mut app.plan_tool, PlanTool::Routes, "Escape routes");
+        }
         if (app.plan_zoom != 1.0 || app.plan_centre.is_some()) && ui.button("Fit view").clicked() {
             app.plan_zoom = 1.0;
             app.plan_centre = None;
@@ -34,6 +37,9 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
             }
             PlanTool::Trace => "Click inside an outline, or click the room's corners · Enter finishes · wheel zooms, drag pans"
                 .to_string(),
+            PlanTool::Routes => {
+                "Click along the middle of an escape route · Enter or double-click finishes · Esc or right-click drops it".to_string()
+            }
             PlanTool::Select => {
                 "Click or box-drag on the floor to select luminaires · drag to move · Ctrl+Z to undo"
                     .to_string()
@@ -59,10 +65,10 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
             ui.label(egui::RichText::new("hold Alt to place freely").weak().small());
         });
     }
-    if !ui.ctx().text_edit_focused() && app.plan_tool != PlanTool::Trace {
+    if !ui.ctx().text_edit_focused() && !matches!(app.plan_tool, PlanTool::Trace | PlanTool::Routes) {
         crate::selection::keys(ui.ctx(), app);
     }
-    if !matches!(app.plan_tool, PlanTool::Area | PlanTool::Trace) {
+    if !matches!(app.plan_tool, PlanTool::Area | PlanTool::Trace | PlanTool::Routes) {
         crate::selection::selection_bar(ui, app);
     }
     let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
@@ -134,7 +140,7 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
     let (unit, decimals) = (layer.unit(), layer.decimals_up_to(max_lux));
     let has_shown = shown.is_some();
     if let Some(res) = shown {
-        let g = &app.grid;
+        let g = app.layer_calc_grid(app.shown_layer());
         let du = g.u / g.nu as f64;
         let dv = g.v / g.nv as f64;
         let cell_px = (du.length() as f32 * scale).min(dv.length() as f32 * scale);
@@ -266,7 +272,7 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
     }
 
     if resp.drag_started_by(PointerButton::Primary)
-        && app.plan_tool != PlanTool::Area
+        && !matches!(app.plan_tool, PlanTool::Area | PlanTool::Routes)
         && let Some(pos) = pointer
     {
         app.dragging = match luminaire_at(app, pos).map(|k| app.luminaire_source[k]) {
@@ -457,6 +463,7 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
             app.open_opening = Some(app.room.openings.len() - 1);
         }
     } else if resp.clicked()
+        && app.plan_tool != PlanTool::Routes
         && let Some(pos) = pointer
     {
         let w = to_world(pos);
@@ -497,6 +504,7 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
         }
     }
     if resp.secondary_clicked()
+        && app.plan_tool != PlanTool::Routes
         && let Some(pos) = pointer
         && let Some((g, Some(p))) = luminaire_at(app, pos).map(|k| app.luminaire_source[k])
     {
@@ -695,6 +703,10 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
                         }
                     }
                 }
+                if let Some(e) = app.emergency.as_ref().filter(|_| inside.is_none() && app.shown_layer() == crate::app::Layer::Emergency) {
+                    let v = e.at(DVec3::new(w.x, w.y, 1e-6), DVec3::Z);
+                    ui.label(egui::RichText::new(format!("emergency {v:.2} lx on the floor")).strong());
+                }
                 if hovered_item.is_some() {
                     ui.label(egui::RichText::new("drag to move · click to edit").weak().small());
                 }
@@ -843,6 +855,13 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
         FontId::proportional(13.0),
         text,
     );
+
+    crate::emergency::draw_plan(&painter, app, &to_screen, scale, text);
+    if app.plan_tool == PlanTool::Routes {
+        crate::emergency::route_tool(ui, app, &resp, &painter, &to_screen, &to_world);
+    } else {
+        app.route_draft.clear();
+    }
 
     // North arrow, when sunlight is calculated: plan up is turned by the north angle.
     if app.room.sun.enabled && app.daylight_in {

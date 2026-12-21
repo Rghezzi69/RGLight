@@ -4,6 +4,19 @@ Notable changes to RGLight, newest first. Dates are when the version was release
 
 ## [Unreleased]
 
+- Emergency lighting to EN 1838:2024. A luminaire group can be maintained (lit in normal use and
+  in an emergency) or non-maintained (lit only in an emergency, and dark in normal use), with
+  its emergency output as a share of normal output. Under "Emergency lighting" a room can be
+  checked: escape routes drawn on the plan with a width (at least 1 lx across the middle of the
+  route, at most 40:1), the open area (at least 0.5 lx on the floor 0.5 m clear of the walls,
+  40:1), high-risk task areas (10 % of the task illuminance and at least 15 lx, uniformity 0.1),
+  safety equipment on the walls (first aid points, fire alarm call points, fire-fighting
+  equipment: at least 5 lx vertical, with a luminaire within 2 m), and disability glare
+  (intensity 60°–90° from the downward vertical against the limit for the mounting height).
+  Direct light only, with shadows from furniture, times an emergency maintenance factor. The
+  plan, 3D and the PDF report can show the emergency light; the report lists every check.
+  The glare limits above 3 m mounting height were taken from secondary sources.
+- Project format version 14.
 - Shading: an overhang above a window (depth, height above the head, how far it runs past the
   sides) and fins at its sides. They block the sky, the ground and the sun, and show on the
   plan, in 3D and in the report.
