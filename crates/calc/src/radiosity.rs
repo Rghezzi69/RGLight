@@ -736,6 +736,29 @@ impl Prepared {
 }
 
 impl Prepared {
+    /// One Gauss–Seidel sweep of the inter-reflections: each patch's exitance `m` from the
+    /// light arriving directly (`direct`) and from the other patches as they are. Returns the
+    /// largest change.
+    pub fn sweep(&self, direct: &[f64], m: &mut [f64]) -> f64 {
+        let n = self.patches.len();
+        let mut max_change: f64 = 0.0;
+        for i in 0..n {
+            let incoming: f64 = match &self.ff {
+                Some(ff) => ff[i * n..(i + 1) * n].iter().zip(m.iter()).map(|(&f, &mj)| f as f64 * mj).sum(),
+                None => 0.0,
+            };
+            let new = self.patches[i].reflectance * (direct[i] + incoming);
+            max_change = max_change.max((new - m[i]).abs());
+            m[i] = new;
+        }
+        max_change
+    }
+
+    /// The solution of patches leaving `exitance` with `direct` arriving on them.
+    pub fn solution(&self, direct: Vec<f64>, exitance: Vec<f64>, iterations: usize) -> RadiositySolution {
+        RadiositySolution { patches: self.patches.clone(), direct, exitance, occluders: self.occluders.clone(), iterations, beyond: Vec::new() }
+    }
+
     /// Illuminance arriving on patch `i` from patches leaving `exitance` (lm/m²).
     pub fn received(&self, i: usize, exitance: &[f64]) -> f64 {
         let n = self.patches.len();

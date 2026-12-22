@@ -54,6 +54,7 @@ illuminance 100 lx).
 | TC21 Shading and blinds | Sky and ground through a window with an overhang and fins at four points, both skies; sun on the floor from the south (30°, 40°) and the south-west; light on the outer face of a window; a window with closed blinds glowing evenly; one sunny and one overcast hour of a year with blinds, against the full calculation of that moment with the same blinds closed by the LM-83 rule | Brute force tracing each ray past the shading; the sunlit area 2 m·(1.3 m − 0.8 m·tan α)/tan α; (1 + ρ)·E/2 and cos θ; L·∫cos θ cos θw/d² dA; the full calculation | 25 | 0.44 % | 1 % |
 | TC22 General skies | CIE standard general skies (ISO 15469) and the Perez all-weather sky: L/Lz for types 1 and 12 against the published examples; types 1, 7 and 12 and two Perez skies scaled to the outdoor illuminance, and their light on vertical planes facing three ways; the sky component through a rooflight and a window at five points, for type 12 and the two Perez skies, with the sun in front of the window | Published values (CIE S 011 examples as given by the colour library); a sum over 10⁶ directions of the sky; brute-force integration over the opening, 10⁶ elements | 37 | 0.45 % | 1 % |
 | TC23 Daylight between rooms | Room B lit through a 2 × 2.4 m opening from room A, which has a window: the sky seen through the window and the opening at five points of B, for an open doorway under the CIE overcast sky and for a glazed window with internal glazing (τ 0.8) under a clear CIE sky; the sun 15° high through both, at five floor points in and out of its patch and as the flux on B's floor; then an 8 × 4 m room with a window cut in two by a fully open wall, against the room in one piece: daylight factors (CIE overcast) and lux at a sunny moment (Perez sky), ρ 0, 0.5 and 0.8 | Brute-force integration over the window, 10⁶ elements, keeping the rays that pass the opening; the sunlit area worked out by hand; the undivided room with 7200 patches | 28 | 0.22 % | 1 % |
+| TC24 The year through a door | An 8 × 4 m room with a window cut in two by a fully open wall: the far half, which has no window, lit through the opening; three hours of the year (sunny, hazy and overcast, Perez sky) at five points, ρ 0, 0.5 and 0.8, and its floor's hours of sun over a year at 50° N | The room in one piece, each hour calculated in full, with 7200 patches; hours of sun of the room in one piece | 46 | 4.8 % | 5 % (reflected light within 1 %; the clear hour's direct sky through two openings in a row is where the sky grid's interpolation round the sun shows most) |
 
 ### Area sources: why it matters
 
@@ -75,8 +76,8 @@ distance, which keeps the error under 1 %.
 - **Light between rooms, in full**: light that crosses two openings in a row without
   meeting a surface between them reaches the third room only once reflected. Wall and
   ceiling grids and glare leave out the direct light of the next room's luminaires
-  through the opening. Hours of sun and the year count only a room's own windows and
-  rooflights, not daylight through doors.
+  through the opening. Over a year (TC24), light comes from the rooms next door
+  only, not from rooms further away, and their blinds stay open.
 - **A year, in full**: the sky in each hour is the Perez all-weather sky, interpolated
   between 217 points on the sky, which smooths the bright patch round a clear sun
   (TC20, up to 2.7 %). Blinds close window by window by the LM-83

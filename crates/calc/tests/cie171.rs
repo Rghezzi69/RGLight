@@ -1650,3 +1650,75 @@ fn tc23_daylight_between_rooms() {
     let worst = t.finish();
     assert!(worst < 0.01, "worst error {:.2} %", worst * 100.0);
 }
+
+/// The year in a room lit only through an opening from the room next door: one room cut in
+/// two by a fully open wall, the far half against the room in one piece. Daylight of single
+/// hours (sunny, hazy, overcast) at the far half's points, and its hours of sun.
+#[test]
+fn tc24_the_year_through_a_door() {
+    use calc::annual::{self, HourSky};
+    use calc::floor::{self, Link};
+    let mut t = Table::new("TC24 the year through a door");
+    let link = [Link { a: (0, 1), b: (1, 0), transmittance: 1.0 }];
+    let uniform = DaylightSettings { sky: Sky::Uniform, ground_reflectance: 0.0 };
+    // Points of the far half, in its own coordinates; the room in one piece has them 4 m further.
+    let far: Vec<(DVec3, DVec3)> = vec![
+        (DVec3::new(2.0, 0.5, 0.8), DVec3::Z),
+        (DVec3::new(1.0, 2.0, 0.8), DVec3::Z),
+        (DVec3::new(3.0, 3.5, 0.8), DVec3::Z),
+        (DVec3::new(2.0, 3.99, 1.2), -DVec3::Y),
+        (DVec3::new(0.01, 2.0, 1.2), DVec3::X),
+    ];
+    let shift = DVec3::Y * 4.0;
+    let sun = sun_vector(35.0, 165.0);
+    for rho in [0.0, 0.5, 0.8] {
+        let refl = Reflectances { ceiling: rho, walls: rho, floor: rho };
+        let window = Opening { placement: Placement::Wall { wall: 0, start: 1.0, end: 3.0, bottom: 1.0, top: 2.2 }, transmittance: 1.0, glazed: false, depth: 0.0, internal: false, shading: Default::default() };
+        let mut whole = Scene::rectangle(4.0, 8.0, 3.0, refl);
+        whole.max_patches = 7200;
+        whole.openings.push(window);
+        let pw = radiosity::prepare(&whole);
+        let wall = Placement::Wall { wall: 0, start: 0.0, end: 4.0, bottom: 0.0, top: 3.0 };
+        let (a, b) = two_rooms(1.0, false, wall, 1.0, refl);
+        let prepared = [Arc::new(radiosity::prepare(&a)), Arc::new(radiosity::prepare(&b))];
+        let daylights = [Daylight::new(&a, uniform), Daylight::new(&b, uniform)];
+        let next = floor::next_doors(&prepared, &daylights, &[DVec2::ZERO, DVec2::new(0.0, 4.0)], &link, 1);
+        assert_eq!(next.len(), 1);
+        for (name, hour) in [
+            ("sunny hour", HourSky { sun: Some(sun), direct_normal: 50000.0, diffuse_horizontal: 15000.0, sunshine: true }),
+            ("hazy hour", HourSky { sun: Some(sun), direct_normal: 20000.0, diffuse_horizontal: 30000.0, sunshine: true }),
+            ("overcast hour", HourSky { sun: Some(sun), direct_normal: 0.0, diffuse_horizontal: 15000.0, sunshine: false }),
+        ] {
+            let coeffs = annual::Coefficients::with_next_doors(&daylights[1], &next, &prepared[1], far.clone(), false, &[hour], 0.2, 1e-7);
+            let moment = daylight::Moment {
+                sun: hour.sun,
+                direct_normal: hour.direct_normal,
+                diffuse_horizontal: hour.diffuse_horizontal,
+                sky: Sky::perez(sun, hour.direct_normal, hour.diffuse_horizontal),
+                ground_reflectance: 0.2,
+            };
+            let one = daylight::solve_moment(&whole, &pw, moment, 1e-7);
+            for (i, &(p, n)) in far.iter().enumerate() {
+                t.add(format!("ρ = {rho}, {name}, far point {}", i + 1), one.lux_at(p + shift, n), coeffs.lux(i, &hour).0);
+            }
+        }
+        // Hours of sun over a year at 50° N, every hour, at the far half's floor.
+        if rho == 0.0 {
+            let site = annual::Site { latitude: 50.0, longitude: 0.0, utc_offset: 0.0, north_deg: 0.0 };
+            let steps = annual::year_steps(&site, 0.0, None);
+            let floor_points: Vec<(DVec3, DVec3)> = (0..4).flat_map(|i| (0..4).map(move |j| (DVec3::new(0.5 + i as f64, 0.5 + j as f64, 0.0), DVec3::Z))).collect();
+            let borrowed: Vec<daylight::Borrowed> = next.iter().map(|nd| nd.borrowed.clone()).collect();
+            let got = annual::sun_hours_with(&daylights[1], &borrowed, prepared[1].occluders(), &floor_points, &steps);
+            let shifted: Vec<(DVec3, DVec3)> = floor_points.iter().map(|&(p, n)| (p + shift, n)).collect();
+            let want = annual::sun_hours(&Daylight::new(&whole, uniform), pw.occluders(), &shifted, &steps);
+            let total = |v: &[(f64, f64)]| v.iter().map(|x| x.0).sum::<f64>();
+            assert!(total(&want) > 0.0, "the sun reaches the far half");
+            t.add("hours of sun over the year, far half's floor (sum of 16 points)", total(&want), total(&got));
+        }
+    }
+    let worst = t.finish();
+    // Reflected light agrees within 1 %; the direct sky of a clear hour seen through two
+    // openings in a row is a small piece of sky, where the sky grid's interpolation of the
+    // bright patch round the sun is felt most (TC20 allows 3 % for a room's own windows).
+    assert!(worst < 0.05, "worst error {:.2} %", worst * 100.0);
+}

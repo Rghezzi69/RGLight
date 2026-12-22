@@ -127,6 +127,8 @@ pub struct YearKey {
     pub ground_reflectance: f64,
     pub weather: Option<WeatherFile>,
     pub grid: [f64; 3],
+    /// The floor around the room, when daylight comes through doors from next door.
+    pub floor: Option<crate::floor::FloorKey>,
 }
 
 /// Results of a year.
@@ -160,11 +162,11 @@ pub struct YearJob {
 
 impl YearJob {
     /// Start the calculation; `ctx` is asked to repaint when it ends.
-    pub fn start(key: YearKey, prepared: Arc<Prepared>, grid: CalcGrid, ctx: Option<egui::Context>) -> Self {
+    pub fn start(key: YearKey, prepared: Arc<Prepared>, grid: CalcGrid, floor: Option<Arc<crate::floor::YearFloor>>, ctx: Option<egui::Context>) -> Self {
         let result = Arc::new(Mutex::new(None));
         let (out, k) = (result.clone(), key.clone());
         std::thread::spawn(move || {
-            let r = compute(k, &prepared, &grid);
+            let r = compute(k, &prepared, &grid, floor.as_deref());
             *out.lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
@@ -179,8 +181,9 @@ impl YearJob {
     }
 }
 
-/// The calculation itself (also used directly by tests).
-pub fn compute(key: YearKey, prepared: &Prepared, grid: &CalcGrid) -> YearResults {
+/// The calculation itself (also used directly by tests). `floor`: the rooms around, when
+/// daylight comes through doors from next door.
+pub fn compute(key: YearKey, prepared: &Prepared, grid: &CalcGrid, floor: Option<&crate::floor::YearFloor>) -> YearResults {
     let started = Instant::now();
     let weather = key.weather.as_ref().map(|w| w.weather.as_ref());
     // The sun over the year follows the weather file's place and time zone when there is one.
@@ -206,7 +209,8 @@ pub fn compute(key: YearKey, prepared: &Prepared, grid: &CalcGrid) -> YearResult
         }
     }
     let n = points.len();
-    let year = annual::compute(&key.scene, prepared, points, n, true, &settings, weather, 1e-3);
+    let next = floor.map(crate::floor::YearFloor::next_doors).unwrap_or_default();
+    let year = annual::compute_with_next_doors(&key.scene, &next, prepared, points, n, true, &settings, weather, 1e-3);
     let to_grid = |f: &dyn Fn(&PointYear) -> f64| {
         let mut values = vec![f64::NAN; grid.nu * grid.nv];
         for (k, p) in index.iter().zip(&year.points[..n]) {

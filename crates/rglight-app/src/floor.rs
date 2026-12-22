@@ -375,6 +375,48 @@ pub fn daylight_key(plan: &FloorPlan, rooms: &FloorRooms) -> FloorKey {
     (per_room, plan.doors.links.clone())
 }
 
+/// What the year of the room on screen needs of the floor: every room prepared, its scene
+/// for daylight, where it sits, and the doors between them.
+pub struct YearFloor {
+    pub prepared: Vec<Arc<Prepared>>,
+    pub scenes: Vec<Scene>,
+    pub origins: Vec<DVec2>,
+    pub links: Vec<Link>,
+    pub active: usize,
+}
+
+impl YearFloor {
+    pub fn new(plan: &FloorPlan, rooms: &FloorRooms) -> Self {
+        Self {
+            prepared: rooms.prepared.clone(),
+            scenes: (0..plan.entries.len()).map(|k| daylight_scene(plan, rooms, k)).collect(),
+            origins: plan.entries.iter().map(|e| e.origin).collect(),
+            links: plan.doors.links.clone(),
+            active: plan.active,
+        }
+    }
+
+    /// The rooms next door to the room on screen, for the year.
+    pub fn next_doors(&self) -> Vec<calc::floor::NextDoor> {
+        let uniform = calc::daylight::DaylightSettings { sky: calc::daylight::Sky::Uniform, ground_reflectance: 0.0 };
+        let daylights: Vec<calc::daylight::Daylight> = self.scenes.iter().map(|s| calc::daylight::Daylight::new(s, uniform)).collect();
+        calc::floor::next_doors(&self.prepared, &daylights, &self.origins, &self.links, self.active)
+    }
+}
+
+/// The windows and rooflights of the rooms next door that the room on screen sees through
+/// doors and internal glazing, for the sun.
+pub fn borrowed_sun(plan: &FloorPlan, rooms: &FloorRooms) -> Vec<calc::daylight::Borrowed> {
+    let daylights: Vec<calc::daylight::Daylight> = (0..plan.entries.len()).map(|k| calc::daylight::Daylight::new(&daylight_scene(plan, rooms, k), Default::default())).collect();
+    let list: Vec<calc::floor::DaylightRoom> = plan
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(k, e)| calc::floor::DaylightRoom { prepared: &rooms.prepared[k], daylight: &daylights[k], origin: e.origin })
+        .collect();
+    calc::floor::borrowed_daylight(&list, &plan.doors.links).swap_remove(plan.active)
+}
+
 /// Daylight factors on the whole floor, with each room's openings as sources.
 pub fn daylight_factor(plan: &FloorPlan, rooms: &FloorRooms, settings: calc::daylight::DaylightSettings) -> (calc::floor::FloorDaylight, Vec<calc::daylight::Daylight>) {
     let daylights: Vec<calc::daylight::Daylight> = (0..plan.entries.len()).map(|k| calc::daylight::Daylight::new(&daylight_scene(plan, rooms, k), settings)).collect();

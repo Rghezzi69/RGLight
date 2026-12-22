@@ -4,6 +4,13 @@ Notable changes to RGLight, newest first. Dates are when the version was release
 
 ## [Unreleased]
 
+- Daylight through doors over a year: hours of sun over the day and the year, daylight
+  autonomy, sDA, ASE and the EN 17037 hourly method count the sun and daylight that come
+  through doors and internal glazing from the rooms next door, with the light reflected back
+  and forth between the rooms. A room with no windows of its own gets them too. Rooms
+  further away are left out, and the blinds of the rooms next door stay open.
+- New accuracy case TC24 (the year through a door).
+
 ## [0.4.0] - 2026-12-22
 
 New since 0.3.0: blinds and shading, sky types, daylight between rooms, emergency lighting, and

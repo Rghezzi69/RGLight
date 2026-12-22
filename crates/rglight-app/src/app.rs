@@ -292,7 +292,9 @@ pub struct RGLightApp {
     /// Inputs of the last sunlight calculation.
     sun_key: Option<SunKey>,
     /// Inputs of the last hours-of-sun calculation (the sun settings without the time and sky).
-    sun_hours_key: Option<(Scene, crate::sunlight::SunInputs, [f64; 3])>,
+    sun_hours_key: Option<(Scene, crate::sunlight::SunInputs, [f64; 3], Option<crate::floor::FloorKey>)>,
+    /// The floor around the room for the year, when daylight comes through doors.
+    year_floor: Option<Arc<crate::floor::YearFloor>>,
     pub view3d: View3d,
     pub tab: Tab,
     pub calc_ms: f64,
@@ -409,6 +411,7 @@ impl RGLightApp {
             daylight_key: None,
             sun_key: None,
             sun_hours_key: None,
+            year_floor: None,
             view3d: View3d::default(),
             tab: Tab::Plan,
             calc_ms: 0.0,
@@ -1173,14 +1176,18 @@ impl RGLightApp {
                 self.sun_key = None;
             }
         }
-        // Hours of sun over the day: independent of the time of day and the sky.
+        // Hours of sun over the day: independent of the time of day and the sky. The sun
+        // through doors from the rooms next door counts too.
+        let floor_key = floor_daylight.as_ref().map(|d| d.2.clone());
         match &prepared {
-            Some(prepared) if room.sun.enabled && room.daylight_openings() => {
+            Some(_) if keep_daylight && self.sun_hours.is_some() => {}
+            Some(prepared) if room.sun.enabled && daylight_in => {
                 let day = crate::sunlight::SunInputs { hour: 0.0, sky: Default::default(), sky_model: Default::default(), blinds: Default::default(), ..room.sun.clone() };
-                let key = (scene.clone(), day, [room.workplane, margin, spacing]);
+                let key = (scene.clone(), day, [room.workplane, margin, spacing], floor_key.clone());
                 if self.sun_hours.is_none() || self.sun_hours_key.as_ref() != Some(&key) {
                     let daylight = calc::daylight::Daylight::new(&scene, room.daylight.to_calc());
-                    self.sun_hours = Some(crate::sunlight::SunHours::new(daylight, prepared, &self.grid, &room.sun));
+                    let borrowed = floor_daylight.as_ref().map(|(f, r, _)| crate::floor::borrowed_sun(f, r)).unwrap_or_default();
+                    self.sun_hours = Some(crate::sunlight::SunHours::new(daylight, borrowed, prepared, &self.grid, &room.sun));
                     self.sun_hours_key = Some(key);
                 }
             }
@@ -1189,25 +1196,30 @@ impl RGLightApp {
                 self.sun_hours_key = None;
             }
         }
-        // The year: in the background once asked for, again whenever its inputs change.
-        self.year_key = match &prepared {
-            Some(_) if room.sun.enabled && room.daylight_openings() => Some(crate::year::YearKey {
-                scene: scene.clone(),
-                site: calc::annual::Site { latitude: room.sun.latitude, longitude: room.sun.longitude, utc_offset: room.sun.utc_offset, north_deg: room.sun.north_deg },
-                min_altitude_deg: room.sun.min_altitude_deg,
-                inputs: room.sun.annual,
-                ground_reflectance: room.daylight.ground_reflectance,
-                weather: room.sun.weather.clone(),
-                grid: [room.workplane, margin, spacing],
-            }),
-            _ => None,
-        };
+        // The year: in the background once asked for, again whenever its inputs change. While
+        // dragging, the floor is not prepared: the year's inputs stay as they were.
+        if !(keep_daylight && self.year_key.is_some()) {
+            self.year_key = match &prepared {
+                Some(_) if room.sun.enabled && daylight_in => Some(crate::year::YearKey {
+                    scene: scene.clone(),
+                    site: calc::annual::Site { latitude: room.sun.latitude, longitude: room.sun.longitude, utc_offset: room.sun.utc_offset, north_deg: room.sun.north_deg },
+                    min_altitude_deg: room.sun.min_altitude_deg,
+                    inputs: room.sun.annual,
+                    ground_reflectance: room.daylight.ground_reflectance,
+                    weather: room.sun.weather.clone(),
+                    grid: [room.workplane, margin, spacing],
+                    floor: floor_key,
+                }),
+                _ => None,
+            };
+            self.year_floor = floor_daylight.as_ref().map(|(f, r, _)| Arc::new(crate::floor::YearFloor::new(f, r)));
+        }
         match (&prepared, &self.year_key) {
             (Some(prepared), Some(key)) if self.year_wanted && !draft => {
                 let done = self.year.as_ref().is_some_and(|y| y.key == *key);
                 let running = self.year_job.as_ref().is_some_and(|j| j.key == *key);
                 if !done && !running {
-                    self.year_job = Some(crate::year::YearJob::start(key.clone(), prepared.clone(), self.grid.clone(), self.egui_ctx.clone()));
+                    self.year_job = Some(crate::year::YearJob::start(key.clone(), prepared.clone(), self.grid.clone(), self.year_floor.clone(), self.egui_ctx.clone()));
                 }
             }
             (_, None) => {
@@ -1364,7 +1376,7 @@ impl RGLightApp {
         }
         let (Some(key), Some((_, prepared))) = (self.year_key.clone(), self.prepared.clone()) else { return };
         self.year_job = None;
-        self.year = Some(crate::year::compute(key, &prepared, &self.grid));
+        self.year = Some(crate::year::compute(key, &prepared, &self.grid, self.year_floor.as_deref()));
     }
 
     /// The workplane values of a layer.
@@ -1856,7 +1868,7 @@ impl RGLightApp {
             if self.room.sun.enabled {
                 self.sun_play_controls(ui);
             }
-            if self.room.sun.enabled && self.room.daylight_openings() {
+            if self.room.sun.enabled && self.daylight_in {
                 ui.add_space(4.0);
                 crate::year::year_panel(ui, self);
             }

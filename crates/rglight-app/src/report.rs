@@ -1406,8 +1406,8 @@ fn notes(r: &mut Report, reflected: (bool, bool), daylight: bool, sun: bool, doo
                  cut in two: within 1 %, see VALIDATION.md, TC19). Daylight passes the same way: the sky and the sun seen \
                  through a window of the next room and the opening, and the daylight reflected there (TC23). Light crossing \
                  two openings in a row reaches the third room only once reflected. Wall and ceiling grids and glare leave \
-                 out the direct light of the next room's luminaires through the opening. Hours of sun and the year count \
-                 only a room's own windows and rooflights.";
+                 out the direct light of the next room's luminaires through the opening. Hours of sun and the year count the sun and daylight \
+                 through the opening too (TC24), from the rooms next door only, with their blinds open.";
         r.para(s, 9.0, BLACK);
     }
     if reflected.1 {
@@ -1583,6 +1583,38 @@ mod tests {
         assert!(d.avg > 0.0 && d.avg < own * 0.5, "room 2 {} vs room 1 {own}", d.avg);
         assert!(d.max > 2.0 * d.min, "brightest by the door: {d:?}");
         assert!(app.sun.as_ref().expect("sunlight through the door").grid.stats.avg > 0.0);
+        // Hours of sun over the day and the year come through the door too: a wide west
+        // window and a wide door let the low afternoon sun through both.
+        app.switch_room(0);
+        for o in app.room.openings.iter_mut() {
+            if o.lets_daylight_in() {
+                (o.offset, o.width, o.sill, o.height) = (0.25, 3.5, 0.1, 2.5);
+            } else if o.wall == 1 {
+                (o.offset, o.width, o.height) = (0.5, 3.0, 2.5);
+            }
+        }
+        app.switch_room(1);
+        app.recalculate_now();
+        let day = app.sun_hours.as_ref().expect("hours of sun in a room with no windows");
+        assert!(day.patches.iter().any(|&h| h > 0.0), "some surface sees the sun through the window and the door");
+        assert!(day.windows.is_empty(), "no windows of its own");
+        app.room.sun.weather = Some(crate::year::clear_weather(51.5, -0.1, 0.0));
+        app.room.sun.annual.target = 5.0;
+        app.calculate_year_now();
+        let y = app.year.as_ref().expect("the year of a room lit through a door");
+        assert!(y.key.floor.is_some());
+        assert!(y.patch_sun.iter().any(|&h| h > 0.0));
+        let a = y.autonomy_grid.as_ref().unwrap();
+        assert!(a.stats.max > 0.0, "daylight through the door over the year: {:?}", a.stats);
+        // Closing the door off (removing it) leaves the room dark over the year.
+        app.switch_room(0);
+        let door = app.room.openings.iter().position(|o| !o.lets_daylight_in()).unwrap();
+        let saved = app.room.openings.remove(door);
+        app.switch_room(1);
+        app.recalculate_now();
+        assert!(!app.daylight_in && app.year_key.is_none() && app.sun_hours.is_none());
+        app.switch_room(0);
+        app.room.openings.insert(door, saved);
     }
 
     #[test]

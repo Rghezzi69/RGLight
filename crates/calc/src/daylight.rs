@@ -620,6 +620,11 @@ impl Daylight {
     /// luminance of the ground. Buildings outside reflect the sky and the ground evenly;
     /// closed blinds are left out.
     pub fn direct_basis(&self, point: DVec3, normal: DVec3, occluders: Option<&Occluders>, basis: &crate::sky::SkyBasis) -> (Vec<f64>, f64) {
+        self.direct_basis_via(point, normal, occluders, basis, None)
+    }
+
+    /// [`Self::direct_basis`] seen through an opening into another room.
+    fn direct_basis_via(&self, point: DVec3, normal: DVec3, occluders: Option<&Occluders>, basis: &crate::sky::SkyBasis, portal: Option<&Portal>) -> (Vec<f64>, f64) {
         let n = normal.normalize_or_zero();
         let mut nodes = vec![0.0; crate::sky::NODES];
         let mut ground = 0.0;
@@ -647,7 +652,7 @@ impl Daylight {
             }
         };
         for a in &self.apertures {
-            self.through(a, point, n, occluders, None, &mut add);
+            self.through(a, point, n, occluders, portal, &mut add);
         }
         (nodes, ground)
     }
@@ -925,6 +930,21 @@ impl Borrowed {
     /// lux of direct normal illuminance.
     pub fn sun_at(&self, point: DVec3, normal: DVec3, sun: DVec3, here: Option<&Occluders>) -> f64 {
         self.via(point, here, |p, portal| self.daylight.sun_via(p, normal, sun, self.occluders.as_ref(), Some(portal)))
+    }
+
+    /// [`Daylight::direct_basis`] through the opening: per unit luminance of each node of the
+    /// sky grid, and per lux on the ground with reflectance 1 (times π), at `point` of this room.
+    pub fn sky_basis(&self, point: DVec3, normal: DVec3, here: Option<&Occluders>, basis: &crate::sky::SkyBasis) -> (Vec<f64>, f64) {
+        let blocked = |x: DVec3| {
+            let x = x + self.shift;
+            here.is_some_and(|o| o.blocked(x + (point - x) * 1e-6, point))
+        };
+        let portal = Portal { pieces: &self.portal, blocked_there: &blocked };
+        let (mut nodes, ground) = self.daylight.direct_basis_via(point - self.shift, normal, self.occluders.as_ref(), basis, Some(&portal));
+        for x in &mut nodes {
+            *x *= self.transmittance;
+        }
+        (nodes, ground * self.transmittance)
     }
 
     /// [`Self::sun_at`] averaged over a patch of this room.
@@ -1283,8 +1303,19 @@ impl Daylight {
     /// Hours of direct sun at `point` on a surface facing `normal`, over the steps of a
     /// day from [`crate::sun::day_steps`].
     pub fn sun_hours_at(&self, point: DVec3, normal: DVec3, steps: &[(DVec3, f64)], occluders: Option<&Occluders>) -> f64 {
+        self.sun_hours_with(&[], point, normal, steps, occluders)
+    }
+
+    /// [`Self::sun_hours_at`], with the sun also coming through doors from `borrowed`.
+    pub fn sun_hours_with(&self, borrowed: &[Borrowed], point: DVec3, normal: DVec3, steps: &[(DVec3, f64)], occluders: Option<&Occluders>) -> f64 {
         // A fold from +0, so a point that never sees the sun shows 0 rather than −0.
-        steps.iter().filter(|(s, _)| self.sun_at(point, normal, *s, occluders) > 0.0).fold(0.0, |sum, (_, h)| sum + h)
+        steps.iter().filter(|(s, _)| self.sun_reaches(borrowed, point, normal, *s, occluders)).fold(0.0, |sum, (_, h)| sum + h)
+    }
+
+    /// Whether the sun in direction `sun` reaches a point, through this room's openings or
+    /// through doors from `borrowed`.
+    pub fn sun_reaches(&self, borrowed: &[Borrowed], point: DVec3, normal: DVec3, sun: DVec3, occluders: Option<&Occluders>) -> bool {
+        self.sun_at(point, normal, sun, occluders) > 0.0 || borrowed.iter().any(|b| b.sun_at(point, normal, sun, occluders) > 0.0)
     }
 
     /// EN 17037 reference points of the windows (not rooflights), with the index of the
@@ -1307,7 +1338,12 @@ impl Daylight {
 
 /// Hours of direct sun on every point of a grid over a day's steps.
 pub fn compute_sun_hours_grid(grid: &CalcGrid, daylight: &Daylight, occluders: Option<&Occluders>, steps: &[(DVec3, f64)]) -> GridResult {
-    crate::grid_values(grid, |p| daylight.sun_hours_at(p, grid.normal, steps, occluders))
+    compute_sun_hours_grid_with(grid, daylight, &[], occluders, steps)
+}
+
+/// [`compute_sun_hours_grid`], with the sun also coming through doors from `borrowed`.
+pub fn compute_sun_hours_grid_with(grid: &CalcGrid, daylight: &Daylight, borrowed: &[Borrowed], occluders: Option<&Occluders>, steps: &[(DVec3, f64)]) -> GridResult {
+    crate::grid_values(grid, |p| daylight.sun_hours_with(borrowed, p, grid.normal, steps, occluders))
 }
 
 /// Daylight in a room at one moment (lx), with the sun.

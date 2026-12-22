@@ -154,51 +154,143 @@ pub fn solve(rooms: &[FloorRoom], links: &[Link], tolerance: f64) -> FloorSoluti
 
 /// Solve the rooms in turn, each lit by the surfaces of its neighbours seen through the
 /// openings between them, until that light settles. `direct`: the direct light on each patch.
-fn exchange(rooms: &[&Prepared], origins: &[DVec2], links: &[Link], sides: &[(Vec<usize>, Vec<usize>)], direct: &[Vec<f64>], tolerance: f64) -> (Vec<RadiositySolution>, usize) {
-    /// One way through one opening: the room lit, the room seen, its patches seen (as indices
-    /// in it), the opening and the surfaces beyond it, and per patch of the room lit, the
-    /// factor to each patch seen.
-    struct Way {
-        to: usize,
-        from: usize,
-        sources: Vec<usize>,
-        beyond: Beyond,
-        factors: Vec<Vec<(usize, f64)>>,
+/// One way through one opening: the room lit, the room seen, its patches seen (as indices
+/// in it), the opening and the surfaces beyond it, and per patch of the room lit, the
+/// factor to each patch seen.
+#[derive(Clone, Debug)]
+struct Way {
+    to: usize,
+    from: usize,
+    sources: Vec<usize>,
+    beyond: Beyond,
+    factors: Vec<Vec<(usize, f64)>>,
+}
+
+impl Way {
+    /// The way from room `from` into room `to` through the opening made of `side` (patches of
+    /// `to`); None when the opening has no patches.
+    fn new(rooms: &[&Prepared], origins: &[DVec2], to: usize, from: usize, side: &[usize], transmittance: f64) -> Option<Way> {
+        let portal = outline_of(rooms[to], side)?;
+        let shift = (origins[from] - origins[to]).extend(0.0);
+        let sources: Vec<usize> =
+            rooms[from].patches.iter().enumerate().filter(|(_, p)| !matches!(p.surface, Surface::Opening(_))).map(|(k, _)| k).collect();
+        let beyond = Beyond {
+            patches: sources
+                .iter()
+                .map(|&k| {
+                    let p = &rooms[from].patches[k];
+                    BeyondPatch { polygon: p.polygon.iter().map(|&v| v + shift).collect(), normal: p.normal, exitance: 0.0 }
+                })
+                .collect(),
+            portal,
+            occluders: rooms[from].occluders().cloned(),
+            shift,
+            transmittance: transmittance.clamp(0.0, 1.0),
+        };
+        let here = rooms[to].occluders();
+        let factors: Vec<Vec<(usize, f64)>> = rooms[to]
+            .patches
+            .par_iter()
+            .enumerate()
+            .map(|(k, p)| {
+                if side.contains(&k) {
+                    return Vec::new();
+                }
+                beyond.factors(p.centre + p.normal * 1e-6, p.normal, here)
+            })
+            .collect();
+        Some(Way { to, from, sources, beyond, factors })
     }
+
+    /// The light (lx) the room lit gets on each patch from the room seen, whose patches leave
+    /// `exitance`.
+    fn incident(&self, exitance: &[f64]) -> Vec<f64> {
+        self.factors.iter().map(|row| self.beyond.transmittance * row.iter().map(|&(j, f)| f * exitance[self.sources[j]]).sum::<f64>()).collect()
+    }
+}
+
+impl Beyond {
+    /// The factor from a point of this room to each patch beyond the opening that it sees
+    /// (by index, those above 0); `here`: what blocks lines of sight in this room.
+    fn factors(&self, point: DVec3, normal: DVec3, here: Option<&Occluders>) -> Vec<(usize, f64)> {
+        self.patches.iter().enumerate().map(|(j, s)| (j, self.factor(point, normal, s, here))).filter(|x| x.1 > 0.0).collect()
+    }
+}
+
+/// Daylight from a room next door, for the year: its windows and rooflights seen through the
+/// opening between the rooms (sky, ground and sun), and its surfaces, as its own windows
+/// light them, seen through the opening. Light this room sends back next door is left out.
+#[derive(Clone, Debug)]
+pub struct NextDoor {
+    /// The other room's openings seen through the opening between the rooms.
+    pub borrowed: Borrowed,
+    /// The other room, prepared.
+    pub prepared: std::sync::Arc<Prepared>,
+    way: Way,
+    /// The other way: this room's surfaces seen from the other room.
+    back: Way,
+}
+
+impl NextDoor {
+    /// Light (lx) on each patch of this room from the other room's surfaces leaving `exitance`.
+    pub fn incident(&self, exitance: &[f64]) -> Vec<f64> {
+        self.way.incident(exitance)
+    }
+
+    /// Light (lx) on each patch of the other room from this room's surfaces leaving `exitance`.
+    pub fn incident_back(&self, exitance: &[f64]) -> Vec<f64> {
+        self.back.incident(exitance)
+    }
+
+    /// At each of `points` of this room, the factor to each surface patch of the other room
+    /// seen through the opening (by the other room's patch index), times the opening's
+    /// transmittance; `here`: what blocks lines of sight in this room.
+    pub fn point_factors(&self, points: &[(DVec3, DVec3)], here: Option<&Occluders>) -> Vec<Vec<(usize, f64)>> {
+        let b = &self.way.beyond;
+        points
+            .par_iter()
+            .map(|&(p, n)| b.factors(p, n, here).into_iter().map(|(j, f)| (self.way.sources[j], f * b.transmittance)).collect())
+            .collect()
+    }
+}
+
+/// The rooms next door to room `target`, each once per opening between them through `links`.
+/// `daylights`: each room's windows and rooflights. Rooms further away are left out.
+pub fn next_doors(prepared: &[std::sync::Arc<Prepared>], daylights: &[Daylight], origins: &[DVec2], links: &[Link], target: usize) -> Vec<NextDoor> {
+    let rooms: Vec<&Prepared> = prepared.iter().map(|p| p.as_ref()).collect();
+    let mut out = Vec::new();
+    for l in links {
+        for (to, from) in [(l.a, l.b), (l.b, l.a)] {
+            if to.0 != target {
+                continue;
+            }
+            let side = opening_patches(rooms[to.0], to.1);
+            let portal_there = opening_patches(rooms[from.0], from.1);
+            let (Some(way), Some(back), Some(outline)) = (
+                Way::new(&rooms, origins, to.0, from.0, &side, l.transmittance),
+                Way::new(&rooms, origins, from.0, to.0, &portal_there, l.transmittance),
+                outline_of(rooms[from.0], &portal_there),
+            ) else {
+                continue;
+            };
+            let borrowed = Borrowed {
+                daylight: daylights[from.0].clone(),
+                occluders: rooms[from.0].occluders().cloned(),
+                shift: (origins[from.0] - origins[to.0]).extend(0.0),
+                portal: vec![outline],
+                transmittance: l.transmittance.clamp(0.0, 1.0),
+            };
+            out.push(NextDoor { borrowed, prepared: prepared[from.0].clone(), way, back });
+        }
+    }
+    out
+}
+
+fn exchange(rooms: &[&Prepared], origins: &[DVec2], links: &[Link], sides: &[(Vec<usize>, Vec<usize>)], direct: &[Vec<f64>], tolerance: f64) -> (Vec<RadiositySolution>, usize) {
     let mut ways: Vec<Way> = Vec::new();
     for (l, (pa, pb)) in links.iter().zip(sides) {
         for (to, from, side) in [(l.a.0, l.b.0, pa), (l.b.0, l.a.0, pb)] {
-            let Some(portal) = outline_of(rooms[to], side) else { continue };
-            let shift = (origins[from] - origins[to]).extend(0.0);
-            let sources: Vec<usize> =
-                rooms[from].patches.iter().enumerate().filter(|(_, p)| !matches!(p.surface, Surface::Opening(_))).map(|(k, _)| k).collect();
-            let beyond = Beyond {
-                patches: sources
-                    .iter()
-                    .map(|&k| {
-                        let p = &rooms[from].patches[k];
-                        BeyondPatch { polygon: p.polygon.iter().map(|&v| v + shift).collect(), normal: p.normal, exitance: 0.0 }
-                    })
-                    .collect(),
-                portal,
-                occluders: rooms[from].occluders().cloned(),
-                shift,
-                transmittance: l.transmittance.clamp(0.0, 1.0),
-            };
-            let here = rooms[to].occluders();
-            let factors: Vec<Vec<(usize, f64)>> = rooms[to]
-                .patches
-                .par_iter()
-                .enumerate()
-                .map(|(k, p)| {
-                    if side.contains(&k) {
-                        return Vec::new();
-                    }
-                    let q = p.centre + p.normal * 1e-6;
-                    beyond.patches.iter().enumerate().map(|(j, s)| (j, beyond.factor(q, p.normal, s, here))).filter(|x| x.1 > 0.0).collect()
-                })
-                .collect();
-            ways.push(Way { to, from, sources, beyond, factors });
+            ways.extend(Way::new(rooms, origins, to, from, side, l.transmittance));
         }
     }
     let solve_one = |r: usize, extra: &[f64]| rooms[r].solve(direct[r].iter().zip(extra).map(|(d, e)| d + e).collect(), tolerance);
@@ -212,9 +304,8 @@ fn exchange(rooms: &[&Prepared], origins: &[DVec2], links: &[Link], sides: &[(Ve
     while !ways.is_empty() && rounds < 100 {
         let mut next: Vec<Vec<f64>> = rooms.iter().map(|r| vec![0.0; r.patches.len()]).collect();
         for w in &ways {
-            let m = &solutions[w.from].exitance;
-            for (k, row) in w.factors.iter().enumerate() {
-                next[w.to][k] += w.beyond.transmittance * row.iter().map(|&(j, f)| f * m[w.sources[j]]).sum::<f64>();
+            for (x, e) in next[w.to].iter_mut().zip(w.incident(&solutions[w.from].exitance)) {
+                *x += e;
             }
         }
         let largest = next.iter().flatten().chain(direct.iter().flatten()).copied().fold(0.0, f64::max).max(1e-12);
@@ -295,8 +386,9 @@ pub struct FloorDaylight {
     pub rounds: usize,
 }
 
-/// Solve the daylight of every room with light passing through `links`.
-pub fn solve_daylight(rooms: &[DaylightRoom], links: &[Link], outdoor: Outdoor, tolerance: f64) -> FloorDaylight {
+/// For each room, the windows and rooflights of the rooms next door that it sees through the
+/// openings between them.
+pub fn borrowed_daylight(rooms: &[DaylightRoom], links: &[Link]) -> Vec<Vec<Borrowed>> {
     let sides: Vec<(Vec<usize>, Vec<usize>)> =
         links.iter().map(|l| (opening_patches(rooms[l.a.0].prepared, l.a.1), opening_patches(rooms[l.b.0].prepared, l.b.1))).collect();
     let mut borrowed: Vec<Vec<Borrowed>> = rooms.iter().map(|_| Vec::new()).collect();
@@ -313,6 +405,14 @@ pub fn solve_daylight(rooms: &[DaylightRoom], links: &[Link], outdoor: Outdoor, 
             });
         }
     }
+    borrowed
+}
+
+/// Solve the daylight of every room with light passing through `links`.
+pub fn solve_daylight(rooms: &[DaylightRoom], links: &[Link], outdoor: Outdoor, tolerance: f64) -> FloorDaylight {
+    let sides: Vec<(Vec<usize>, Vec<usize>)> =
+        links.iter().map(|l| (opening_patches(rooms[l.a.0].prepared, l.a.1), opening_patches(rooms[l.b.0].prepared, l.b.1))).collect();
+    let borrowed = borrowed_daylight(rooms, links);
     // Openings into other rooms take light; windows and rooflights are the sources.
     let inner: Vec<Vec<usize>> = (0..rooms.len())
         .map(|r| links.iter().flat_map(|l| [l.a, l.b]).filter(|s| s.0 == r).map(|s| s.1).collect())

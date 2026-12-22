@@ -302,29 +302,33 @@ pub struct SunHours {
     /// Hours with the sun above the minimum altitude (outdoors, unobstructed).
     pub day_hours: f64,
     daylight: Daylight,
+    /// The rooms next door's windows and rooflights, seen through doors.
+    borrowed: Vec<calc::daylight::Borrowed>,
     steps: Vec<(DVec3, f64)>,
     occluders: Option<Occluders>,
 }
 
 impl SunHours {
-    pub fn new(daylight: Daylight, prepared: &Prepared, grid: &CalcGrid, s: &SunInputs) -> Self {
+    pub fn new(daylight: Daylight, borrowed: Vec<calc::daylight::Borrowed>, prepared: &Prepared, grid: &CalcGrid, s: &SunInputs) -> Self {
         let steps = s.day_steps();
         let occluders = prepared.occluders().cloned();
         let occ = occluders.as_ref();
-        let grid_result = calc::daylight::compute_sun_hours_grid(grid, &daylight, occ, &steps);
+        let grid_result = calc::daylight::compute_sun_hours_grid_with(grid, &daylight, &borrowed, occ, &steps);
         let patches = prepared
             .patches
             .par_iter()
-            .map(|p| if matches!(p.surface, calc::radiosity::Surface::Opening(_)) { 0.0 } else { daylight.sun_hours_at(p.centre + p.normal * 1e-6, p.normal, &steps, occ) })
+            .map(|p| {
+                if matches!(p.surface, calc::radiosity::Surface::Opening(_)) { 0.0 } else { daylight.sun_hours_with(&borrowed, p.centre + p.normal * 1e-6, p.normal, &steps, occ) }
+            })
             .collect();
         let windows = daylight.window_reference_points().into_iter().map(|(k, p, n)| (k, daylight.sun_hours_at(p, n, &steps, occ))).collect();
         let day_hours = steps.iter().fold(0.0, |sum, x| sum + x.1);
-        Self { grid: grid_result, patches, windows, day_hours, daylight, steps, occluders }
+        Self { grid: grid_result, patches, windows, day_hours, daylight, borrowed, steps, occluders }
     }
 
     /// Hours of sun at a point on a surface facing `normal`.
     pub fn at(&self, point: DVec3, normal: DVec3) -> f64 {
-        self.daylight.sun_hours_at(point, normal, &self.steps, self.occluders.as_ref())
+        self.daylight.sun_hours_with(&self.borrowed, point, normal, &self.steps, self.occluders.as_ref())
     }
 
     /// The best window's hours: EN 17037 asks that at least one window reaches the target.
