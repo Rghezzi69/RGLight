@@ -4,6 +4,8 @@ Notable changes to RGLight, newest first. Dates are when the version was release
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-23
+
 - Iso-lines and a grid of values on the plan, the task-area and wall grids under Results, and the
   PDF report. Each can be switched on or off with the false colours. Iso-lines are at round steps or
   at values you type, labelled, coloured by value or black. Values are spaced so they do not overlap.
@@ -16,8 +18,6 @@ Notable changes to RGLight, newest first. Dates are when the version was release
   one more luminaire under the pointer, before you click, with the average, the minimum and U0 before
   and after. The new luminaire counts with its direct light and furniture shadows; the light it
   would reflect is left out of the preview. Iso-lines already follow a luminaire you drag.
-
-## [0.5.0] - 2026-12-22
 
 - Daylight through doors over a year: hours of sun over the day and the year, daylight
   autonomy, sDA, ASE and the EN 17037 hourly method count the sun and daylight that come
