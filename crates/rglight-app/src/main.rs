@@ -5,6 +5,7 @@ mod app;
 mod areas;
 mod emergency;
 mod floor;
+mod display;
 mod groups;
 mod history;
 mod obstructions;

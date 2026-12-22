@@ -3,12 +3,11 @@
 
 use crate::app::{num, RGLightApp};
 use crate::areas::{AreaKind, CalcArea, Plane};
-use crate::plan::false_colour;
 use crate::standards::{self, Achieved, Outcome, Requirement, TaskAchieved, CUSTOM, TASKS};
 use calc::metrics::{self, Ugr, UgrPoint};
 use calc::radiosity::{Furniture, RadiositySolution};
 use calc::{compute_grid_total, CalcGrid, GridResult, LuminaireInstance, Stats};
-use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, Rect, RichText, Sense, Stroke, Vec2};
 use glam::DVec2;
 
 /// Results calculated in addition to the workplane grid (maintained values,
@@ -174,6 +173,17 @@ pub fn results_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
         ui.add_space(8.0);
         ugr_section(ui, app);
         ui.add_space(8.0);
+        // The grids below follow the same display settings as the plan.
+        app.display.controls(ui, "lx");
+        if let Some(k) = crate::display::key(&app.display, "lx") {
+            ui.label(RichText::new(k).weak().small());
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (c, what) in crate::display::swatches(&app.display, "lx") {
+                ui.label(RichText::new("■").color(c));
+                ui.label(RichText::new(what).small());
+            }
+        });
         areas_section(ui, app);
         ui.add_space(8.0);
         walls_section(ui, app);
@@ -361,7 +371,7 @@ fn daylight_section(ui: &mut egui::Ui, app: &RGLightApp) {
         let width = (ui.available_width() - 90.0).max(200.0);
         let scale = (width / w as f32).min(70.0);
         let max = s.max.max(1e-9);
-        grid_map(ui, &d.grid, w as f32 * scale, h as f32 * scale, max, false, 1);
+        grid_map(ui, &app.display, &d.grid, w as f32 * scale, h as f32 * scale, max, false, 1);
         ui.label(RichText::new(format!("Daylight factor on the workplane, colour scale 0 – {max:.1} %. Grey: outside the room or inside furniture.")).weak().small());
     }
     ui.add_space(8.0);
@@ -479,7 +489,7 @@ fn walls_section(ui: &mut egui::Ui, app: &RGLightApp) {
             r.stats.avg,
             r.stats.u0
         ));
-        grid_map(ui, r, g.u.length() as f32 * scale, g.v.length() as f32 * scale, max, true, 0);
+        grid_map(ui, &app.display, r, g.u.length() as f32 * scale, g.v.length() as f32 * scale, max, true, 0);
         ui.add_space(6.0);
     }
     ui.label(RichText::new(format!("Colour scale 0 – {max:.0} lx; brighter cells show as the top colour. Grey: hidden behind furniture.")).weak().small());
@@ -487,7 +497,8 @@ fn walls_section(ui: &mut egui::Ui, app: &RGLightApp) {
 
 /// Draw a grid result as false-colour cells, `w` × `h` points on screen. Row 0
 /// is at the bottom. With `mirror`, columns run right to left.
-fn grid_map(ui: &mut egui::Ui, r: &GridResult, w: f32, h: f32, max: f64, mirror: bool, decimals: usize) {
+#[allow(clippy::too_many_arguments)]
+fn grid_map(ui: &mut egui::Ui, display: &crate::display::Display, r: &GridResult, w: f32, h: f32, max: f64, mirror: bool, decimals: usize) {
     let size = Vec2::new(w.max(4.0), h.max(4.0));
     let (resp, painter) = ui.allocate_painter(size + Vec2::new(0.0, 4.0), Sense::hover());
     let origin = resp.rect.min;
@@ -502,16 +513,19 @@ fn grid_map(ui: &mut egui::Ui, r: &GridResult, w: f32, h: f32, max: f64, mirror:
                 painter.rect_filled(cell, 0.0, Color32::from_gray(120));
                 continue;
             }
-            let fill = false_colour((v / max).min(1.0));
-            painter.rect_filled(cell, 0.0, fill);
-            if cw > 34.0 && ch > 16.0 {
-                let lum = 0.3 * fill.r() as f32 + 0.6 * fill.g() as f32 + 0.1 * fill.b() as f32;
-                let ink = if lum > 140.0 { Color32::BLACK } else { Color32::WHITE };
-                painter.text(cell.center(), Align2::CENTER_CENTER, format!("{v:.decimals$}"), FontId::monospace(10.0), ink);
+            if let Some(fill) = display.cell_fill(v, max) {
+                painter.rect_filled(cell, 0.0, fill);
             }
         }
     }
     let text = ui.visuals().text_color();
+    // Point (x, y) of the grid on the screen.
+    let at = |x: f64, y: f64| {
+        let col = if mirror { (r.nu - 1) as f64 - x } else { x };
+        origin + Vec2::new((col as f32 + 0.5) * cw, size.y - (y as f32 + 0.5) * ch)
+    };
+    let painter = painter.with_clip_rect(Rect::from_min_size(origin, size));
+    crate::display::draw(&painter, display, r, max, decimals, &at, text, 10.0);
     painter.rect_stroke(Rect::from_min_size(origin, size), 0.0, Stroke::new(1.0, text), egui::StrokeKind::Middle);
 }
 
@@ -543,7 +557,7 @@ fn areas_section(ui: &mut egui::Ui, app: &RGLightApp) {
         ui.label(line);
         // Fit the width, at most 140 px per metre so small desks stay readable.
         let scale = (width / a.length as f32).min(140.0);
-        grid_map(ui, &r.result, a.length as f32 * scale, a.depth as f32 * scale, max, false, 0);
+        grid_map(ui, &app.display, &r.result, a.length as f32 * scale, a.depth as f32 * scale, max, false, 0);
         ui.add_space(6.0);
     }
     ui.label(RichText::new(format!("Colour scale 0 – {max:.0} lx. Grey: inside furniture.")).weak().small());

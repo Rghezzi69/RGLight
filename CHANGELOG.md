@@ -4,6 +4,19 @@ Notable changes to RGLight, newest first. Dates are when the version was release
 
 ## [Unreleased]
 
+- Iso-lines and a grid of values on the plan, the task-area and wall grids under Results, and the
+  PDF report. Each can be switched on or off with the false colours. Iso-lines are at round steps or
+  at values you type, labelled, coloured by value or black. Values are spaced so they do not overlap.
+  The lowest value has a blue box and the highest a red box. The settings are saved with the
+  project; older files open with false colours and values, as before.
+- Highlights: values below a level, at least a level, or between two levels, each in a colour you
+  choose. The values take the colour, or the whole cells with "Fill the highlighted cells"; the
+  first rule a value meets wins. Shown on the plan, the Results grids and the PDF report, with a key.
+- Preview while placing: with Place luminaires and iso-lines on, dashed lines show the room with
+  one more luminaire under the pointer, before you click, with the average, the minimum and U0 before
+  and after. The new luminaire counts with its direct light and furniture shadows; the light it
+  would reflect is left out of the preview. Iso-lines already follow a luminaire you drag.
+
 ## [0.5.0] - 2026-12-22
 
 - Daylight through doors over a year: hours of sun over the day and the year, daylight

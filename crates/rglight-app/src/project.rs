@@ -49,6 +49,9 @@ pub struct ProjectFile {
     #[serde(default, skip_serializing)]
     pub layout: Option<LegacyLayout>,
     pub luminaires: Vec<EmbeddedPhotometry>,
+    /// How result grids are shown. Older files have none and get the defaults.
+    #[serde(default)]
+    pub display: crate::display::Display,
 }
 
 /// A room in the file. A floor plan shared with an earlier room is written once: the later
@@ -125,6 +128,7 @@ impl ProjectFile {
             groups: Vec::new(),
             layout: None,
             luminaires,
+            display: Default::default(),
         }
     }
 

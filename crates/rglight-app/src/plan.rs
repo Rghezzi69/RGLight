@@ -9,6 +9,7 @@ use crate::snap::{self, Guide};
 use calc::geometry;
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Key, Painter, PointerButton, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use glam::{DVec2, DVec3};
+use std::sync::Arc;
 
 pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
     ui.horizontal_wrapped(|ui| {
@@ -54,6 +55,10 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
         };
         ui.label(egui::RichText::new(hint).weak());
     });
+    if app.plan_tool != PlanTool::Trace && app.layer_grid(app.shown_layer()).is_some() {
+        let unit = app.shown_layer().unit();
+        app.display.controls(ui, unit);
+    }
     if !matches!(app.plan_tool, PlanTool::Area | PlanTool::Trace) {
         ui.horizontal_wrapped(|ui| {
             let s = &mut app.snap;
@@ -151,23 +156,23 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
         let du = g.u / g.nu as f64;
         let dv = g.v / g.nv as f64;
         let cell_px = (du.length() as f32 * scale).min(dv.length() as f32 * scale);
-        let font = FontId::monospace((cell_px * 0.32).clamp(7.0, 13.0));
         for j in 0..res.nv {
             for i in 0..res.nu {
                 let lux = res.at(i, j);
-                if !lux.is_finite() {
-                    continue;
-                }
+                let Some(fill) = lux.is_finite().then(|| app.display.cell_fill(lux, max_lux)).flatten() else { continue };
                 let corner = g.origin + du * i as f64 + dv * j as f64;
                 let a = to_screen(corner.x, corner.y);
                 let b = to_screen(corner.x + du.x + dv.x, corner.y + du.y + dv.y);
-                painter.rect_filled(Rect::from_two_pos(a, b), 0.0, false_colour(lux / max_lux));
-                if app.show_values && cell_px >= 26.0 {
-                    let c = Rect::from_two_pos(a, b).center();
-                    painter.text(c, Align2::CENTER_CENTER, format!("{lux:.decimals$}"), font.clone(), Color32::BLACK);
-                }
+                painter.rect_filled(Rect::from_two_pos(a, b), 0.0, fill);
             }
         }
+        // Point (x, y) of the grid on the screen.
+        let at = |x: f64, y: f64| {
+            let p = g.origin + du * (x + 0.5) + dv * (y + 0.5);
+            to_screen(p.x, p.y)
+        };
+        let font_size = (cell_px * 0.32).clamp(9.0, 12.0);
+        crate::display::draw(&painter, &app.display, res, max_lux, decimals, &at, ui.visuals().text_color(), font_size);
     }
 
     if let Some(u) = app.room.underlay.as_ref().filter(|u| u.show) {
@@ -843,6 +848,32 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
         let r = Rect::from_two_pos(to_screen(a.x, a.y), to_screen(b.x, b.y));
         painter.rect(r, 0.0, Color32::from_rgba_unmultiplied(245, 130, 20, 30), Stroke::new(1.5, Color32::from_rgb(245, 130, 20)), egui::StrokeKind::Middle);
     }
+    // While placing: the iso-lines the room would have with one more luminaire here.
+    if let Some((q, _, true)) = &placing
+        && app.display.lines
+        && app.display.preview
+        && layer == crate::app::Layer::Electric
+        && let Some(after) = place_preview(app, *q)
+    {
+        let g = &app.grid;
+        let (du, dv) = (g.u / g.nu as f64, g.v / g.nv as f64);
+        let at = |x: f64, y: f64| {
+            let p = g.origin + du * (x + 0.5) + dv * (y + 0.5);
+            to_screen(p.x, p.y)
+        };
+        let before = app.result.as_ref().map(|r| r.stats.clone());
+        let levels = app.display.levels(after.stats.min, after.stats.max);
+        crate::display::draw_preview(&painter, &levels, &after, &at);
+        let s = &after.stats;
+        let line = match before {
+            Some(b) => format!("With one more: Ē {:.0} → {:.0} lx · Emin {:.0} → {:.0} · U₀ {:.2} → {:.2}", b.avg, s.avg, b.min, s.min, b.u0, s.u0),
+            None => format!("With this luminaire: Ē {:.0} lx · Emin {:.0} · U₀ {:.2}", s.avg, s.min, s.u0),
+        };
+        let p = full.left_top() + Vec2::new(6.0, 6.0);
+        let galley = painter.layout_no_wrap(line, FontId::proportional(12.0), Color32::WHITE);
+        painter.rect_filled(Rect::from_min_size(p, galley.size() + Vec2::new(8.0, 4.0)), 3.0, crate::display::PREVIEW_COLOUR);
+        painter.galley(p + Vec2::new(4.0, 2.0), galley, Color32::WHITE);
+    }
     if let Some((q, guides, ghost)) = &placing {
         draw_placement(&painter, *q, guides, *ghost, app, &to_screen, text);
     }
@@ -883,8 +914,16 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
     }
 
     if has_shown {
-        let bar = Rect::from_min_size(Pos2::new(full.right() - legend_w + 8.0, area.top()), Vec2::new(16.0, area.height()));
-        legend(&legend_painter, bar, max_lux, unit, text);
+        if app.display.colours {
+            let bar = Rect::from_min_size(Pos2::new(full.right() - legend_w + 8.0, area.top()), Vec2::new(16.0, area.height()));
+            legend(&legend_painter, bar, max_lux, unit, text);
+        }
+        let mut bottom = full.left_bottom() + Vec2::new(6.0, -6.0);
+        if let Some(k) = crate::display::key(&app.display, unit) {
+            painter.text(bottom, Align2::LEFT_BOTTOM, k, FontId::proportional(11.0), text);
+            bottom.y -= 16.0;
+        }
+        crate::display::draw_swatches(&painter, &app.display, unit, bottom, text);
     } else if app.daylight.is_none() {
         painter.text(
             room_rect.center(),
@@ -1143,6 +1182,38 @@ fn draw_placement(
 }
 
 /// The active group, if luminaires can be placed in it one by one.
+/// What a placing preview was made for: pointer (mm), calculation and number of groups.
+pub type PreviewKey = (i64, i64, u64, usize);
+
+/// The workplane grid with one more luminaire at `q` (its direct light, with shadows from
+/// furniture), added to the result as it is. Kept while the pointer stays put.
+pub(crate) fn place_preview(app: &mut RGLightApp, q: DVec2) -> Option<Arc<calc::GridResult>> {
+    let key = ((q.x * 1000.0).round() as i64, (q.y * 1000.0).round() as i64, app.calc_ms.to_bits(), app.groups.len());
+    if let Some((k, r)) = &app.place_preview
+        && *k == key
+    {
+        return Some(r.clone());
+    }
+    let mut group = match individual_target(app) {
+        Some(g) => app.groups[g].clone(),
+        None => new_individual_group(app),
+    };
+    group.points = vec![[q.x, q.y, 0.0]];
+    group.enabled = true;
+    let lum = crate::floor::luminaires(&app.room, std::slice::from_ref(&group), &app.outline, &app.library).luminaires;
+    if lum.is_empty() {
+        return None;
+    }
+    let mf = app.room.maintenance_factor;
+    let extra = match &app.solution {
+        Some(sol) => calc::compute_grid_direct(&lum, &app.grid, mf, sol),
+        None => calc::compute_grid_total(&lum, &app.grid, mf, None),
+    };
+    let after = Arc::new(crate::display::add_grids(app.result.as_ref(), &extra));
+    app.place_preview = Some((key, after.clone()));
+    Some(after)
+}
+
 fn individual_target(app: &RGLightApp) -> Option<usize> {
     app.active_group.filter(|&g| app.groups.get(g).is_some_and(|g| g.arrangement == Arrangement::Individual))
 }
@@ -1150,6 +1221,15 @@ fn individual_target(app: &RGLightApp) -> Option<usize> {
 /// Make a new individual group, copying the luminaire type and mounting from
 /// the active group (or the selected library entry), and make it active.
 fn start_individual_group(app: &mut RGLightApp) -> usize {
+    let group = new_individual_group(app);
+    app.groups.push(group);
+    let g = app.groups.len() - 1;
+    app.active_group = Some(g);
+    app.open_group = Some(g);
+    g
+}
+/// A new individual group like the active group (or the selected library entry), not yet added.
+fn new_individual_group(app: &RGLightApp) -> LuminaireGroup {
     let from = app.active_group.and_then(|g| app.groups.get(g));
     let luminaire = from.and_then(|g| g.luminaire).or(app.selected).or((!app.library.is_empty()).then_some(0));
     let height = from.map_or(app.room.height, |g| g.mounting_height);
@@ -1159,12 +1239,9 @@ fn start_individual_group(app: &mut RGLightApp) -> usize {
         group.rotation_deg = f.rotation_deg;
         group.tilt_deg = f.tilt_deg;
     }
-    app.groups.push(group);
-    let g = app.groups.len() - 1;
-    app.active_group = Some(g);
-    app.open_group = Some(g);
-    g
+    group
 }
+
 /// A sloped ceiling on the plan: the ridge of a pitched ceiling as a dashed line, or an
 /// arrow up a single slope, each labelled with the highest ceiling.
 fn draw_slope(painter: &Painter, app: &RGLightApp, to_screen: &dyn Fn(f64, f64) -> Pos2, colour: Color32) {

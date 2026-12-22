@@ -825,22 +825,14 @@ fn plan_page(r: &mut Report, app: &RGLightApp, layer: Layer) {
         for j in 0..res.nv {
             for i in 0..res.nu {
                 let lux = res.at(i, j);
-                if !lux.is_finite() {
-                    continue;
-                }
+                let Some(fc) = lux.is_finite().then(|| app.display.cell_fill(lux, max_lux)).flatten() else { continue };
                 let c = g.origin + du * i as f64 + dv * j as f64;
                 let corners = [c, c + du, c + du + dv, c + dv].map(|p| p.truncate());
-                let fc = crate::plan::false_colour(lux / max_lux);
                 r.path(poly(&corners), true, Some(Rgb(fc.r(), fc.g(), fc.b())), None);
-                if cell_pt >= 16.0 {
-                    let centre = to((corners[0] + corners[2]) / 2.0);
-                    let t = format!("{lux:.decimals$}");
-                    let size = (cell_pt * 0.3).clamp(4.5, 7.0);
-                    let w = r.m.width(&t, size);
-                    r.text(centre.0 - w / 2.0, centre.1 + size * 0.35, size, &t, BLACK);
-                }
             }
         }
+        let at = |x: f64, y: f64| to((g.origin + du * (x + 0.5) + dv * (y + 0.5)).truncate());
+        grid_overlay(r, &app.display, res, max_lux, decimals, &at, (cell_pt * 0.3).clamp(5.0, 7.0));
     }
     // The CAD floor plan over the colours, cut to the plan box.
     if let Some(u) = app.room.underlay.as_ref().filter(|u| u.show) {
@@ -944,7 +936,7 @@ fn plan_page(r: &mut Report, app: &RGLightApp, layer: Layer) {
         r.text(x, y, 8.0, &t, GREY);
     }
     // Legend.
-    if shown.is_some() {
+    if shown.is_some() && app.display.colours {
         let (lx, ly, lh) = (W - MARGIN - 40.0, box_y, box_h);
         let steps = 40;
         for k in 0..steps {
@@ -961,6 +953,27 @@ fn plan_page(r: &mut Report, app: &RGLightApp, layer: Layer) {
         r.text(lx, ly - 6.0, 7.5, unit, GREY);
     }
     r.y = box_y + box_h + 30.0;
+    if let Some(k) = crate::display::key(&app.display, unit).filter(|_| shown.is_some()) {
+        r.y -= 8.0;
+        r.para(&k, 7.5, GREY);
+        r.y += 4.0;
+    }
+    // The highlights, as coloured squares with what each picks out.
+    let swatches = crate::display::swatches(&app.display, unit);
+    if shown.is_some() && !swatches.is_empty() {
+        let mut x = MARGIN;
+        for (c, what) in swatches {
+            let w = r.m.width(&r.m.clean(&what), 7.5);
+            if x + w + 14.0 > W - MARGIN {
+                x = MARGIN;
+                r.y += 11.0;
+            }
+            r.rect(x, r.y - 6.5, 7.0, 7.0, Some(Rgb(c.r(), c.g(), c.b())), None);
+            r.text(x + 10.0, r.y, 7.5, &what, GREY);
+            x += w + 22.0;
+        }
+        r.y += 10.0;
+    }
     if let Some(res) = app.result.as_ref().filter(|_| !daylight) {
         let st = &res.stats;
         r.table(
@@ -975,6 +988,102 @@ fn plan_page(r: &mut Report, app: &RGLightApp, layer: Layer) {
                 cell(st.count.to_string()),
             ]],
         );
+    }
+}
+
+/// Iso-lines, values and the lowest/highest marks over a grid on the page, as on the
+/// plan. `at(x, y)` takes grid point coordinates to the page.
+fn grid_overlay(
+    r: &mut Report,
+    d: &crate::display::Display,
+    res: &calc::GridResult,
+    max: f64,
+    decimals: usize,
+    at: &dyn Fn(f64, f64) -> (f32, f32),
+    size: f32,
+) {
+    use crate::display::{contours, label, min_max_points, MAX_COLOUR, MIN_COLOUR};
+    let rgb = |c: eframe::egui::Color32| Rgb(c.r(), c.g(), c.b());
+    let white = Rgb(255, 255, 255);
+    // Boxes already used, as (left, top, right, bottom).
+    let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let free = |placed: &[(f32, f32, f32, f32)], b: (f32, f32, f32, f32)| {
+        placed.iter().all(|p| b.2 < p.0 || b.0 > p.2 || b.3 < p.1 || b.1 > p.3)
+    };
+    let marks = if d.min_max { min_max_points(res) } else { None };
+    if let Some((lo, hi)) = marks {
+        for ((i, j), colour) in [(lo, MIN_COLOUR), (hi, MAX_COLOUR)] {
+            let (x, y) = at(i as f64, j as f64);
+            let t = format!("{:.decimals$}", res.at(i, j));
+            let w = r.m.width(&t, size + 0.5);
+            let b = (x - w / 2.0 - 2.0, y - size * 0.75, x + w / 2.0 + 2.0, y + size * 0.6);
+            r.rect(b.0, b.1, b.2 - b.0, b.3 - b.1, Some(white), Some((rgb(colour), 1.2, false)));
+            r.text(x - w / 2.0, y + size * 0.35, size + 0.5, &t, BLACK);
+            placed.push((b.0 - 1.0, b.1 - 1.0, b.2 + 1.0, b.3 + 1.0));
+        }
+    }
+    if d.lines {
+        for level in d.levels(res.stats.min, res.stats.max) {
+            let colour = if d.colours || d.black_lines { BLACK } else { rgb(crate::plan::false_colour((level / max.max(1e-9)).min(1.0))) };
+            for line in contours(res, level) {
+                let pts: Vec<(f32, f32)> = line.iter().map(|&(x, y)| at(x, y)).collect();
+                if pts.len() < 2 {
+                    continue;
+                }
+                let lengths: Vec<f32> = pts.windows(2).map(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt()).collect();
+                let total: f32 = lengths.iter().sum();
+                r.path(pts.clone(), false, None, Some((colour, if d.colours { 0.6 } else { 0.9 }, false)));
+                if total < 50.0 {
+                    continue;
+                }
+                let (mut left, mut spot) = (total / 2.0, pts[0]);
+                for (k, l) in lengths.iter().enumerate() {
+                    if left <= *l {
+                        let t = left / l.max(1e-6);
+                        spot = (pts[k].0 + (pts[k + 1].0 - pts[k].0) * t, pts[k].1 + (pts[k + 1].1 - pts[k].1) * t);
+                        break;
+                    }
+                    left -= l;
+                }
+                let t = label(level);
+                let w = r.m.width(&t, size);
+                let b = (spot.0 - w / 2.0 - 1.5, spot.1 - size * 0.7, spot.0 + w / 2.0 + 1.5, spot.1 + size * 0.5);
+                if !free(&placed, b) {
+                    continue;
+                }
+                r.rect(b.0, b.1, b.2 - b.0, b.3 - b.1, Some(white), None);
+                r.text(spot.0 - w / 2.0, spot.1 + size * 0.35, size, &t, BLACK);
+                placed.push((b.0 - 1.5, b.1 - 1.5, b.2 + 1.5, b.3 + 1.5));
+            }
+        }
+    }
+    if d.values {
+        let o = at(0.0, 0.0);
+        let dist = |p: (f32, f32)| ((p.0 - o.0).powi(2) + (p.1 - o.1).powi(2)).sqrt();
+        let (du, dv) = (dist(at(1.0, 0.0)), dist(at(0.0, 1.0)));
+        let w = r.m.width(&format!("{:.decimals$}", res.stats.max), size);
+        let step = |d: f32| if d <= 0.0 { usize::MAX } else { ((w.max(size * 2.0) + 4.0) / d).ceil().max(1.0) as usize };
+        let (su, sv) = (step(du), step(dv));
+        if su < res.nu.max(2) * 4 && sv < res.nv.max(2) * 4 {
+            let (off_u, off_v) = ((res.nu - 1) % su / 2, (res.nv - 1) % sv / 2);
+            for j in (off_v..res.nv).step_by(sv) {
+                for i in (off_u..res.nu).step_by(su) {
+                    let v = res.at(i, j);
+                    if !v.is_finite() || marks.is_some_and(|(lo, hi)| (i, j) == lo || (i, j) == hi) {
+                        continue;
+                    }
+                    let (x, y) = at(i as f64, j as f64);
+                    let t = format!("{v:.decimals$}");
+                    let tw = r.m.width(&t, size);
+                    let b = (x - tw / 2.0, y - size * 0.7, x + tw / 2.0, y + size * 0.4);
+                    if !free(&placed, b) {
+                        continue;
+                    }
+                    let colour = rgb(d.value_ink(v, max, eframe::egui::Color32::from_rgb(BLACK.0, BLACK.1, BLACK.2)));
+                    r.text(x - tw / 2.0, y + size * 0.35, size, &t, colour);
+                }
+            }
+        }
     }
 }
 
@@ -1647,6 +1756,71 @@ mod tests {
         crate::areas::add_task_areas_on_desks(&mut app.room.areas, &furniture);
         app.recalculate_now();
         app
+    }
+
+    #[test]
+    fn the_plan_shows_iso_lines_values_and_the_lowest_and_highest() {
+        let mut app = sample_app();
+        let res = app.result.clone().expect("result");
+        let texts = |r: &Report| -> Vec<String> {
+            r.pages.iter().flatten().filter_map(|op| match op { Op::Text { text, .. } => Some(text.clone()), _ => None }).collect()
+        };
+        let lines_drawn = |r: &Report| r.pages.iter().flatten().filter(|op| matches!(op, Op::Path { closed: false, stroke: Some(_), fill: None, .. })).count();
+        app.display = crate::display::Display { lines: false, ..Default::default() };
+        let plain = layout(&app, "Test", "2026-12-22");
+        app.display = crate::display::Display { lines: true, ..Default::default() };
+        let with_lines = layout(&app, "Test", "2026-12-22");
+        assert!(lines_drawn(&with_lines) > lines_drawn(&plain), "iso-lines are drawn");
+        let levels = crate::display::Display { auto_levels: true, ..Default::default() }.levels(res.stats.min, res.stats.max);
+        assert!(!levels.is_empty() && levels.iter().all(|&l| l > res.stats.min && l < res.stats.max));
+        // The lowest and highest values are written, and the key says what the boxes mean.
+        let t = texts(&with_lines);
+        assert!(t.iter().any(|s| *s == format!("{:.0}", res.stats.min)), "lowest value written");
+        assert!(t.iter().any(|s| *s == format!("{:.0}", res.stats.max)), "highest value written");
+        assert!(t.iter().any(|s| s.contains("blue box: lowest")));
+        // Lines only, no colours: no coloured cells in the plan.
+        app.display = crate::display::Display { colours: false, lines: true, ..Default::default() };
+        let bare = layout(&app, "Test", "2026-12-22");
+        let filled = |r: &Report| r.pages.iter().flatten().filter(|op| matches!(op, Op::Path { fill: Some(_), .. })).count();
+        assert!(filled(&bare) + res.stats.count / 2 < filled(&with_lines), "cells are not filled without false colours");
+    }
+
+    #[test]
+    fn the_placing_preview_adds_one_luminaire_to_the_room() {
+        let mut app = sample_app();
+        let placed: usize = app.groups.iter().map(|g| g.points.len()).sum();
+        let before = app.result.clone().expect("result");
+        let q = glam::DVec2::new(1.0, 1.0);
+        let after = crate::plan::place_preview(&mut app, q).expect("preview");
+        assert_eq!((after.nu, after.nv), (before.nu, before.nv));
+        assert!(after.stats.avg > before.stats.avg, "one more luminaire adds light");
+        // The most is added under the new luminaire.
+        let gains: Vec<f64> = after.values.iter().zip(&before.values).map(|(a, b)| a - b).collect();
+        let k = (0..gains.len()).filter(|&k| gains[k].is_finite()).max_by(|&a, &b| gains[a].total_cmp(&gains[b])).unwrap();
+        let p = app.grid.point(k % after.nu, k / after.nu);
+        assert!(p.truncate().distance(q) < 1.0, "most light added at {p:?}");
+        // It is kept while the pointer stays put, and nothing is added to the project.
+        let again = crate::plan::place_preview(&mut app, q).expect("preview");
+        assert!(std::sync::Arc::ptr_eq(&after, &again));
+        assert_eq!(app.result.as_ref().unwrap().values, before.values);
+        assert_eq!(placed, app.groups.iter().map(|g| g.points.len()).sum::<usize>());
+    }
+
+    #[test]
+    fn highlights_colour_the_report_plan() {
+        let mut app = sample_app();
+        let res = app.result.clone().expect("result");
+        let level = (res.stats.min + res.stats.max) / 2.0;
+        app.display.highlights = vec![crate::display::Highlight { rule: crate::display::Rule::Above, a: level, colour: [0, 200, 0], ..Default::default() }];
+        app.display.fill_cells = true;
+        let r = layout(&app, "Test", "2026-12-22");
+        let green = r.pages.iter().flatten().filter(|op| matches!(op, Op::Path { fill: Some(Rgb(0, 200, 0)), .. })).count();
+        let above = res.values.iter().filter(|v| v.is_finite() && **v >= level).count();
+        // Every cell at or above the level, plus the swatch in the key.
+        assert_eq!(green, above + 1);
+        let texts: Vec<String> = r.pages.iter().flatten().filter_map(|op| match op { Op::Text { text, .. } => Some(text.clone()), _ => None }).collect();
+        let what = format!("{} lx or more", crate::display::label(level));
+        assert!(texts.contains(&what), "key names the highlight");
     }
 
     #[test]

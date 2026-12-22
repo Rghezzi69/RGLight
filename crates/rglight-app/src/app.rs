@@ -306,7 +306,10 @@ pub struct RGLightApp {
     pub view3d: View3d,
     pub tab: Tab,
     pub calc_ms: f64,
-    pub show_values: bool,
+    /// How result grids are shown (false colours, iso-lines, values); saved with the project.
+    pub display: crate::display::Display,
+    /// The grid with one more luminaire under the pointer, while placing (see plan::place_preview).
+    pub place_preview: Option<(crate::plan::PreviewKey, Arc<calc::GridResult>)>,
     /// Floor outline actually used for the calculation (anticlockwise).
     pub outline: Vec<DVec2>,
     pub floor_area: f64,
@@ -424,7 +427,8 @@ impl RGLightApp {
             view3d: View3d::default(),
             tab: Tab::Plan,
             calc_ms: 0.0,
-            show_values: true,
+            display: Default::default(),
+            place_preview: None,
             outline: Vec::new(),
             floor_area: 0.0,
             outline_error: None,
@@ -719,6 +723,7 @@ impl RGLightApp {
             self.rooms.push(RoomEntry::default());
         }
         self.active_room = project.active.min(self.rooms.len() - 1);
+        self.display = project.display.clone();
         self.room = self.rooms[self.active_room].room.clone();
         self.groups = self.rooms[self.active_room].groups.clone();
         self.active_group = (!self.groups.is_empty()).then_some(0);
@@ -771,7 +776,9 @@ impl RGLightApp {
             .iter()
             .map(|e| EmbeddedPhotometry::new(file_name(&e.path), e.photometry.format, e.text.clone()))
             .collect();
-        ProjectFile::new(self.rooms_synced(), self.active_room, luminaires).save(path)
+        let mut project = ProjectFile::new(self.rooms_synced(), self.active_room, luminaires);
+        project.display = self.display.clone();
+        project.save(path)
     }
 
     /// Do something that replaces or closes the project, first asking about
@@ -2057,7 +2064,6 @@ impl RGLightApp {
                 ui.label(RichText::new("Import a luminaire to calculate.").weak());
             }
         }
-        ui.checkbox(&mut self.show_values, "Show values on plan");
 
         ui.separator();
         egui::CollapsingHeader::new(format!("Import log ({})", self.log.len())).show(ui, |ui| {
