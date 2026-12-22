@@ -5,7 +5,7 @@ Free, open-source lighting design software for **Windows 11, macOS and Linux**, 
 - **Free to use**: dual-licensed MIT OR Apache-2.0. Use it privately or commercially, share it, modify it. No account, licence key, telemetry or registration.
 - **Free to import any luminaire**: reads IES LM-63 (`.ies`, all revisions 1986–2019) and EULUMDAT (`.ldt`) from any manufacturer. Files are never locked to a vendor catalogue. Import files one by one, several at once, a whole folder, or by drag-and-drop. The parsers are tolerant: a file that bends the standard still loads where possible, and each problem is reported as a warning instead of the file being rejected.
 
-## Status (0.3)
+## Status (0.5)
 
 | Area | State |
 |---|---|

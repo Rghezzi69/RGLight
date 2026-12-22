@@ -4,6 +4,8 @@ Notable changes to RGLight, newest first. Dates are when the version was release
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
 - Daylight through doors over a year: hours of sun over the day and the year, daylight
   autonomy, sDA, ASE and the EN 17037 hourly method count the sun and daylight that come
   through doors and internal glazing from the rooms next door, with the light reflected back
