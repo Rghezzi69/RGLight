@@ -10,6 +10,17 @@ Notable changes to RGLight, newest first. Dates are when the version was release
   and forth between the rooms. A room with no windows of its own gets them too. Rooms
   further away are left out, and the blinds of the rooms next door stay open.
 - New accuracy case TC24 (the year through a door).
+- Outdoor sites: a room can be an outdoor site (a car park, yard or square). Its outline is
+  the site boundary and the ground is lit by luminaires on poles, with direct light only;
+  ground grid with Ē, Emin, Emax, U₀ and Emin/Emax, on the plan, in 3D (poles, luminaires
+  and ground) and in the PDF report.
+- Aiming: any luminaire group can be aimed at a point (x, y, height), turning and tilting
+  each luminaire so its downward axis points there; shown on the plan as dashed aim lines.
+- Obtrusive light (CIE 150): vertical illuminance on the property line, facing into the
+  site, from the ground up to a chosen height, against the environmental zone's limit
+  before and after curfew (groups can be marked as still lit after curfew). Each edge is
+  coloured on the plan and in 3D, and listed in the report.
+- Project files are now version 16.
 
 ## [0.4.0] - 2026-12-22
 

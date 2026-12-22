@@ -54,6 +54,12 @@ pub struct LuminaireGroup {
     pub on_ceiling: bool,
     pub rotation_deg: f64,
     pub tilt_deg: f64,
+    /// Aim each luminaire's downward axis at `aim_point` (x, y, z in metres), in place of
+    /// the rotation and tilt.
+    pub aim: bool,
+    pub aim_point: [f64; 3],
+    /// Outdoor sites: still lit after curfew, for the obtrusive light check.
+    pub after_curfew: bool,
     /// Light output multiplier, 0–1 (power is assumed to scale with it).
     pub dimming: f64,
     /// Whether the luminaires light in an emergency (non-maintained: only then).
@@ -78,6 +84,9 @@ impl Default for LuminaireGroup {
             on_ceiling: false,
             rotation_deg: 0.0,
             tilt_deg: 0.0,
+            aim: false,
+            aim_point: [0.0; 3],
+            after_curfew: true,
             dimming: 1.0,
             emergency: crate::emergency::EmergencyMode::None,
             emergency_output: 1.0,
@@ -166,6 +175,8 @@ pub struct PanelContext<'a> {
     /// The highest point of the ceiling (the same as `room_height` when it is flat).
     pub ceiling_top: f64,
     pub default_luminaire: Option<usize>,
+    /// An outdoor site: no ceiling, and groups can stay on after curfew.
+    pub outdoor: bool,
 }
 
 /// The "Luminaires in the room" panel: add, edit, convert and remove groups.
@@ -263,15 +274,34 @@ pub fn groups_panel(
                         ui.end_row();
                     }
                 }
-                ui.label("Mounting");
-                ui.checkbox(&mut g.on_ceiling, "On the ceiling")
-                    .on_hover_text("Each luminaire at the ceiling above it, following a sloped ceiling");
-                ui.end_row();
-                if !g.on_ceiling {
-                    num(ui, "Mounting height (m)", &mut g.mounting_height, 0.1..=100.0);
+                if cx.outdoor {
+                    num(ui, "Pole height (m)", &mut g.mounting_height, 0.1..=100.0);
+                } else {
+                    ui.label("Mounting");
+                    ui.checkbox(&mut g.on_ceiling, "On the ceiling")
+                        .on_hover_text("Each luminaire at the ceiling above it, following a sloped ceiling");
+                    ui.end_row();
+                    if !g.on_ceiling {
+                        num(ui, "Mounting height (m)", &mut g.mounting_height, 0.1..=100.0);
+                    }
                 }
-                num(ui, "Rotation (°)", &mut g.rotation_deg, -360.0..=360.0);
-                num(ui, "Tilt (°)", &mut g.tilt_deg, -180.0..=180.0);
+                ui.label("Aiming");
+                ui.checkbox(&mut g.aim, "Aim at a point")
+                    .on_hover_text("Turn and tilt every luminaire of the group so its downward axis points at one spot, as floodlights on poles are aimed");
+                ui.end_row();
+                if g.aim {
+                    num(ui, "Aim x (m)", &mut g.aim_point[0], -10000.0..=10000.0);
+                    num(ui, "Aim y (m)", &mut g.aim_point[1], -10000.0..=10000.0);
+                    num(ui, "Aim height (m)", &mut g.aim_point[2], -100.0..=1000.0);
+                } else {
+                    num(ui, "Rotation (°)", &mut g.rotation_deg, -360.0..=360.0);
+                    num(ui, "Tilt (°)", &mut g.tilt_deg, -180.0..=180.0);
+                }
+                if cx.outdoor {
+                    ui.label("After curfew");
+                    ui.checkbox(&mut g.after_curfew, "still lit").on_hover_text("For the obtrusive light check after curfew");
+                    ui.end_row();
+                }
                 ui.label("Dimming");
                 let mut percent = g.dimming * 100.0;
                 if ui

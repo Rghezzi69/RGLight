@@ -74,6 +74,10 @@ pub struct Room {
     pub slope: crate::room::CeilingSlope,
     /// CAD floor plan shown behind the plan view.
     pub underlay: Option<crate::underlay::Underlay>,
+    /// An outdoor site: the outline is the site boundary, the ground is lit by luminaires on
+    /// poles with direct light only, and there are no walls or ceiling.
+    pub outdoor: bool,
+    pub site: crate::site::SiteInputs,
 }
 
 impl Room {
@@ -116,6 +120,8 @@ impl Default for Room {
             sun: crate::sunlight::SunInputs::default(),
             slope: crate::room::CeilingSlope::default(),
             underlay: None,
+            outdoor: false,
+            site: crate::site::SiteInputs::default(),
         }
     }
 }
@@ -273,6 +279,8 @@ pub struct RGLightApp {
     pub daylight_in: bool,
     /// The emergency lighting check, when the room asks for it.
     pub emergency: Option<crate::emergency::EmergencyResults>,
+    /// The obtrusive light check of an outdoor site.
+    pub site: Option<crate::site::SiteResults>,
     /// The escape route being drawn on the plan.
     pub route_draft: Vec<DVec2>,
     /// Prepared scenes of the other rooms of the floor, by room index.
@@ -401,6 +409,7 @@ impl RGLightApp {
             joined_doors: 0,
             daylight_in: false,
             emergency: None,
+            site: None,
             route_draft: Vec::new(),
             sun_play: None,
             sun_play_last: 0.0,
@@ -1055,6 +1064,21 @@ impl RGLightApp {
         let ceiling = crate::room::ceiling(room, &outline);
         let built = crate::floor::luminaires(room, &self.groups, &outline, &self.library);
         (self.luminaires, self.luminaire_source, self.lowered) = (built.luminaires, built.sources, built.lowered);
+        // An outdoor site: direct light on the ground and the property line, nothing else.
+        if room.outdoor {
+            let started = std::time::Instant::now();
+            self.floor_area = geometry::signed_area(&outline).abs();
+            let result = compute_grid_total(&self.luminaires, &self.grid, room.maintenance_factor, None);
+            self.direct_avg = result.stats.avg;
+            self.result = Some(result);
+            self.site = crate::site::compute(room, &outline, &self.luminaires, &self.luminaire_source, &self.groups);
+            self.clear_indoor_results();
+            self.outline = outline;
+            self.calc_ms = started.elapsed().as_secs_f64() * 1000.0;
+            self.last_inputs = Some(inputs);
+            return;
+        }
+        self.site = None;
         // The other rooms of the floor plan, and the doors between them.
         let floor_plan = crate::floor::plan(self, room, &outline);
         let doors: Vec<usize> = (0..room.openings.len()).filter(|&k| !room.openings[k].lets_daylight_in()).collect();
@@ -1297,10 +1321,36 @@ impl RGLightApp {
         self.last_inputs = Some(inputs);
     }
 
+    /// Results that only rooms have, dropped for an outdoor site.
+    fn clear_indoor_results(&mut self) {
+        self.surfaces = None;
+        self.more = None;
+        self.solution = None;
+        self.daylight = None;
+        self.daylight_key = None;
+        self.sun = None;
+        self.sun_key = None;
+        self.sun_hours = None;
+        self.sun_hours_key = None;
+        self.year = None;
+        self.year_job = None;
+        self.year_key = None;
+        self.year_floor = None;
+        self.floor = None;
+        self.unmatched_doors.clear();
+        self.joined_doors = 0;
+        self.daylight_in = false;
+        self.emergency = None;
+        self.lowered = 0;
+    }
+
     /// Maintained (direct, reflected) illuminance at a point, with shadows.
     pub fn illuminance_at(&self, point: DVec3, normal: DVec3) -> Option<(f64, f64)> {
-        let sol = self.solution.as_ref()?;
         let mf = self.room.maintenance_factor;
+        if self.room.outdoor {
+            return (!self.luminaires.is_empty()).then(|| (calc::direct_illuminance_with(&self.luminaires, point, normal, None) * mf, 0.0));
+        }
+        let sol = self.solution.as_ref()?;
         // With the floor calculated, luminaires next door shine in through doors too.
         let through = self.floor.as_ref().map_or(0.0, |f| f.solution.through_at(f.active, point, normal));
         let direct = (sol.direct_at(&self.luminaires, point, normal) + through) * mf;
@@ -1722,51 +1772,8 @@ impl RGLightApp {
         ui.separator();
     }
 
-    fn project_panel(&mut self, ui: &mut egui::Ui) {
-        self.rooms_bar(ui);
-        ui.heading("Room");
-        crate::room::shape_inputs(ui, &mut self.room);
-        if let Some(e) = &self.outline_error {
-            ui.colored_label(Color32::from_rgb(220, 80, 80), format!("⚠ Outline not used: {e}"));
-        }
-        egui::Grid::new("room").num_columns(2).show(ui, |ui| {
-            let r = &mut self.room;
-            let label = if r.slope.is_flat(r.height) { "Ceiling height (m)" } else { "Lowest ceiling (m)" };
-            num(ui, label, &mut r.height, 1.0..=50.0);
-            num(ui, "Workplane height (m)", &mut r.workplane, 0.0..=10.0);
-            num(ui, "Border (m)", &mut r.margin, 0.0..=10.0);
-            ui.label("Grid spacing");
-            ui.checkbox(&mut r.auto_spacing, "EN 12464-1 auto");
-            ui.end_row();
-            if !r.auto_spacing {
-                num(ui, "Spacing (m)", &mut r.spacing, 0.05..=10.0);
-            }
-            num(ui, "Maintenance factor", &mut r.maintenance_factor, 0.1..=1.0);
-        });
-        crate::room::slope_inputs(ui, &mut self.room);
-        if self.lowered > 0 {
-            ui.colored_label(
-                Color32::from_rgb(230, 170, 40),
-                format!("⚠ {} luminaire(s) were set above the ceiling and are placed at it", self.lowered),
-            );
-        }
-
-        ui.separator();
-        ui.heading("Floor plan (DXF)");
-        match crate::underlay::panel(ui, &mut self.room) {
-            crate::underlay::PanelAction::Import => self.pick_dxf(),
-            crate::underlay::PanelAction::TakeRoom => {
-                self.tab = Tab::Plan;
-                self.plan_tool = PlanTool::Trace;
-                self.trace.clear();
-            }
-            crate::underlay::PanelAction::FindWindows => self.find_windows_in_plan(),
-            crate::underlay::PanelAction::None => {}
-        }
-        if self.room.underlay.is_none() && self.plan_tool == PlanTool::Trace {
-            self.plan_tool = PlanTool::Select;
-        }
-
+    /// Surfaces, furniture, windows and daylight, task areas and emergency lighting: rooms only.
+    fn indoor_sections(&mut self, ui: &mut egui::Ui) {
         ui.separator();
         ui.heading("Surfaces");
         ui.checkbox(&mut self.room.interreflections, "Include reflected light");
@@ -1889,9 +1896,81 @@ impl RGLightApp {
         ui.separator();
         ui.heading("Emergency lighting");
         crate::emergency::panel(ui, self);
+    }
+
+    fn project_panel(&mut self, ui: &mut egui::Ui) {
+        self.rooms_bar(ui);
+        ui.horizontal(|ui| {
+            ui.heading(if self.room.outdoor { "Site" } else { "Room" });
+            let was = self.room.outdoor;
+            if ui
+                .checkbox(&mut self.room.outdoor, "Outdoor site")
+                .on_hover_text("A car park, yard or square: the outline is the site boundary, the ground is lit by luminaires on poles, with direct light only")
+                .changed()
+                && !was
+            {
+                // Outdoors the light is calculated on the ground, edge to edge.
+                self.room.workplane = 0.0;
+                self.room.margin = 0.0;
+            }
+        });
+        crate::room::shape_inputs(ui, &mut self.room);
+        if let Some(e) = &self.outline_error {
+            ui.colored_label(Color32::from_rgb(220, 80, 80), format!("⚠ Outline not used: {e}"));
+        }
+        egui::Grid::new("room").num_columns(2).show(ui, |ui| {
+            let r = &mut self.room;
+            if r.outdoor {
+                num(ui, "Calculation height (m)", &mut r.workplane, 0.0..=10.0);
+            } else {
+                let label = if r.slope.is_flat(r.height) { "Ceiling height (m)" } else { "Lowest ceiling (m)" };
+                num(ui, label, &mut r.height, 1.0..=50.0);
+                num(ui, "Workplane height (m)", &mut r.workplane, 0.0..=10.0);
+            }
+            num(ui, "Border (m)", &mut r.margin, 0.0..=10.0);
+            ui.label("Grid spacing");
+            ui.checkbox(&mut r.auto_spacing, "EN 12464-1 auto");
+            ui.end_row();
+            if !r.auto_spacing {
+                num(ui, "Spacing (m)", &mut r.spacing, 0.05..=10.0);
+            }
+            num(ui, "Maintenance factor", &mut r.maintenance_factor, 0.1..=1.0);
+        });
+        if !self.room.outdoor {
+            crate::room::slope_inputs(ui, &mut self.room);
+        }
+        if self.lowered > 0 {
+            ui.colored_label(
+                Color32::from_rgb(230, 170, 40),
+                format!("⚠ {} luminaire(s) were set above the ceiling and are placed at it", self.lowered),
+            );
+        }
 
         ui.separator();
-        ui.heading("Luminaires in the room");
+        ui.heading("Floor plan (DXF)");
+        match crate::underlay::panel(ui, &mut self.room) {
+            crate::underlay::PanelAction::Import => self.pick_dxf(),
+            crate::underlay::PanelAction::TakeRoom => {
+                self.tab = Tab::Plan;
+                self.plan_tool = PlanTool::Trace;
+                self.trace.clear();
+            }
+            crate::underlay::PanelAction::FindWindows => self.find_windows_in_plan(),
+            crate::underlay::PanelAction::None => {}
+        }
+        if self.room.underlay.is_none() && self.plan_tool == PlanTool::Trace {
+            self.plan_tool = PlanTool::Select;
+        }
+
+        if self.room.outdoor {
+            ui.separator();
+            ui.heading("Outdoor site");
+            crate::site::panel(ui, self);
+        } else {
+            self.indoor_sections(ui);
+        }
+        ui.separator();
+        ui.heading(if self.room.outdoor { "Luminaires on the site" } else { "Luminaires in the room" });
         let names: Vec<String> = self.library.iter().map(|e| e.photometry.display_name()).collect();
         let default_luminaire = self.selected.or((!self.library.is_empty()).then_some(0));
         crate::groups::groups_panel(
@@ -1905,10 +1984,11 @@ impl RGLightApp {
                 room_height: self.room.height,
                 ceiling_top: crate::room::ceiling(&self.room, &self.outline).range_over(&self.outline).1,
                 default_luminaire,
+                outdoor: self.room.outdoor,
             },
         );
         ui.separator();
-        ui.heading(if self.room.interreflections { "Results: workplane" } else { "Results: direct only" });
+        ui.heading(if self.room.outdoor { "Results: ground" } else if self.room.interreflections { "Results: workplane" } else { "Results: direct only" });
         match &self.result {
             Some(r) => {
                 egui::Grid::new("results").num_columns(2).striped(true).show(ui, |ui| {

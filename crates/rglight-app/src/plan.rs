@@ -14,12 +14,19 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
     ui.horizontal_wrapped(|ui| {
         ui.selectable_value(&mut app.plan_tool, PlanTool::Select, "Select / move");
         ui.selectable_value(&mut app.plan_tool, PlanTool::Place, "Place luminaires");
-        ui.selectable_value(&mut app.plan_tool, PlanTool::Area, "Draw task area");
-        ui.selectable_value(&mut app.plan_tool, PlanTool::Openings, "Add windows");
-        if app.room.underlay.is_some() {
-            ui.selectable_value(&mut app.plan_tool, PlanTool::Trace, "Room from plan");
+        if app.room.outdoor {
+            // A site has no task areas, windows or escape routes.
+            if matches!(app.plan_tool, PlanTool::Area | PlanTool::Openings | PlanTool::Routes) {
+                app.plan_tool = PlanTool::Select;
+            }
+        } else {
+            ui.selectable_value(&mut app.plan_tool, PlanTool::Area, "Draw task area");
+            ui.selectable_value(&mut app.plan_tool, PlanTool::Openings, "Add windows");
         }
-        if app.room.emergency.enabled {
+        if app.room.underlay.is_some() {
+            ui.selectable_value(&mut app.plan_tool, PlanTool::Trace, if app.room.outdoor { "Site from plan" } else { "Room from plan" });
+        }
+        if app.room.emergency.enabled && !app.room.outdoor {
             ui.selectable_value(&mut app.plan_tool, PlanTool::Routes, "Escape routes");
         }
         if (app.plan_zoom != 1.0 || app.plan_centre.is_some()) && ui.button("Fit view").clicked() {
@@ -857,6 +864,7 @@ pub fn plan_view(ui: &mut egui::Ui, app: &mut RGLightApp) {
     );
 
     crate::emergency::draw_plan(&painter, app, &to_screen, scale, text);
+    crate::site::draw_plan(&painter, app, &to_screen, text);
     if app.plan_tool == PlanTool::Routes {
         crate::emergency::route_tool(ui, app, &resp, &painter, &to_screen, &to_world);
     } else {

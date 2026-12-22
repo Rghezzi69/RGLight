@@ -16,6 +16,7 @@ mod results;
 mod report;
 mod room;
 mod selection;
+mod site;
 mod snap;
 mod underlay;
 mod standards;

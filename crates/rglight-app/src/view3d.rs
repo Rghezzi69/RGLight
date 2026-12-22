@@ -680,10 +680,13 @@ pub fn view_3d(ui: &mut egui::Ui, app: &mut RGLightApp, frame: &eframe::Frame) {
     let day = app.daylight.as_ref().filter(|_| layer == Layer::DaylightFactor).map(|d| d.solution.clone());
     let sun = app.sun.as_ref().filter(|_| matches!(layer, Layer::Sunlight | Layer::SunHours)).map(|s| s.solution.clone());
     let electric = app.solution.clone();
-    let sol: &RadiositySolution = match (&day, &sun, &electric) {
-        (Some(d), _, _) => &d.radiosity,
-        (None, Some(s), _) => &s.radiosity,
-        (None, None, Some(s)) => s,
+    // An outdoor site has no room surfaces: its ground is drawn from the grid.
+    let outdoor = app.room.outdoor;
+    let sol: Option<&RadiositySolution> = match (&day, &sun, &electric) {
+        (Some(d), _, _) => Some(&d.radiosity),
+        (None, Some(s), _) => Some(&s.radiosity),
+        (None, None, Some(s)) => Some(s),
+        (None, None, None) if outdoor && app.result.is_some() && !app.luminaires.is_empty() => None,
         (None, None, None) => {
             let msg = if app.daylight.is_some() || app.sun.is_some() {
                 "No luminaires yet: choose a daylight view above, or import a luminaire file"
@@ -702,7 +705,11 @@ pub fn view_3d(ui: &mut egui::Ui, app: &mut RGLightApp, frame: &eframe::Frame) {
         (min, max) = (min.min(lo + o.shift), max.max(hi + o.shift));
     }
     let span = max - min;
-    let height = crate::room::ceiling(&app.room, &app.outline).range_over(&app.outline).1;
+    let height = if outdoor {
+        app.luminaires.iter().map(|l| l.position.z).fold(1.0, f64::max)
+    } else {
+        crate::room::ceiling(&app.room, &app.outline).range_over(&app.outline).1
+    };
     let extent = span.x.max(span.y).max(height) as f32;
     let v = &mut app.view3d;
     if resp.dragged_by(egui::PointerButton::Primary) {
@@ -735,7 +742,10 @@ pub fn view_3d(ui: &mut egui::Ui, app: &mut RGLightApp, frame: &eframe::Frame) {
     let proj = Mat4::perspective_rh(45f32.to_radians(), aspect, distance * 0.01, distance * 10.0);
     let view = Mat4::look_at_rh(eye, target, Vec3::Z);
 
-    let mesh = build_mesh(app, sol, &app.view3d, layer);
+    let mesh = match sol {
+        Some(sol) => build_mesh(app, sol, &app.view3d, layer),
+        None => site_mesh(app, &app.view3d),
+    };
     let gpu = app.view3d.gpu.get_or_insert_with(|| Gpu::new(rs));
     let id = gpu.ensure_target(rs, size);
     gpu.render(rs, proj * view, eye, &mesh.vertices, &mesh.indices);
@@ -750,7 +760,10 @@ pub fn view_3d(ui: &mut egui::Ui, app: &mut RGLightApp, frame: &eframe::Frame) {
         let y = 1.0 - (pos.y - rect.top()) / rect.height() * 2.0;
         let near = inv.project_point3(Vec3::new(x, y, 0.0)).as_dvec3();
         let far = inv.project_point3(Vec3::new(x, y, 1.0)).as_dvec3();
-        let hit = pick(app, sol, eye.as_dvec3(), near, (far - near).normalize(), layer);
+        let hit = match sol {
+            Some(sol) => pick(app, sol, eye.as_dvec3(), near, (far - near).normalize(), layer),
+            None => site_pick(app, near, (far - near).normalize()),
+        };
         if let Some(hit) = hit.as_ref().filter(|h| h.opening) {
             resp.clone().on_hover_ui_at_pointer(|ui| {
                 ui.strong(&hit.what);
@@ -853,6 +866,92 @@ pub fn view_3d(ui: &mut egui::Ui, app: &mut RGLightApp, frame: &eframe::Frame) {
         let bar = Rect::from_min_size(Pos2::new(rect.right() - 62.0, rect.top() + 36.0), Vec2::new(16.0, rect.height() - 72.0));
         legend(&painter, bar, mesh.scale_max, layer.unit(), Color32::from_gray(220));
     }
+}
+
+/// An outdoor site: the ground in the colours of its illuminance, poles with their
+/// luminaires, and the property line coloured by its check before curfew.
+fn site_mesh(app: &RGLightApp, view: &View3d) -> Mesh {
+    let mut mesh = Mesh { vertices: Vec::new(), indices: Vec::new(), scale_max: 1e-9 };
+    let Some(r) = &app.result else { return mesh };
+    let scale_max = r.stats.max.max(1e-9);
+    mesh.scale_max = scale_max;
+    let avg = r.stats.avg.max(1e-9);
+    let colour = |e: f64| -> Rgba {
+        match view.shading {
+            Shading::FalseColour => Rgba::from(false_colour(e / scale_max)),
+            Shading::Brightness => {
+                let g = (1.0 - (-e / avg * std::f64::consts::LN_2).exp()) as f32;
+                Rgba::from_rgb(g, g, g * 0.97)
+            }
+        }
+    };
+    // The site, a little below the grid, for any part the grid leaves out.
+    let ground = Rgba::from_rgb(0.35, 0.36, 0.34);
+    for piece in calc::geometry::convex_pieces(&app.outline) {
+        let pts: Vec<Vec3> = piece.iter().map(|p| p.as_vec2().extend(-0.01)).collect();
+        let cols = vec![ground; pts.len()];
+        mesh.polygon(&pts, &cols, Vec3::Z, false);
+    }
+    let g = &app.grid;
+    let (du, dv) = (g.u / g.nu as f64, g.v / g.nv as f64);
+    let mut cells = Vec::new();
+    for j in 0..r.nv {
+        for i in 0..r.nu {
+            let e = r.at(i, j);
+            if e.is_finite() {
+                let c0 = g.origin + du * i as f64 + dv * j as f64;
+                cells.push(([c0, c0 + du, c0 + du + dv, c0 + dv].map(v3), colour(e)));
+            }
+        }
+    }
+    for (q, c) in cells {
+        mesh.quad(q, [c; 4], Vec3::Z, false);
+    }
+    // Poles: thin grey posts up to each luminaire.
+    let pole = Rgba::from_rgb(0.5, 0.5, 0.52);
+    for l in &app.luminaires {
+        let (x, y, top) = (l.position.x as f32, l.position.y as f32, (l.position.z - 0.05).max(0.0) as f32);
+        let h = 0.04f32;
+        let c = [Vec3::new(x - h, y - h, 0.0), Vec3::new(x + h, y - h, 0.0), Vec3::new(x + h, y + h, 0.0), Vec3::new(x - h, y + h, 0.0)];
+        for k in 0..4 {
+            let (a, b) = (c[k], c[(k + 1) % 4]);
+            let n = (a + b - Vec3::new(2.0 * x, 2.0 * y, 0.0)).normalize_or_zero();
+            mesh.quad([a, b, b + Vec3::Z * top, a + Vec3::Z * top], [pole; 4], n, false);
+        }
+    }
+    luminaire_boxes(&mut mesh, &app.luminaires, &calc::ceiling::Ceiling::flat(1e9), DVec3::ZERO);
+    // The property line, as a strip on the ground along each edge.
+    if let Some(s) = &app.site {
+        let limit = calc::site::trespass_limit(app.room.site.zone, false);
+        let n = app.outline.len().min(s.edges);
+        for k in 0..n {
+            let (a, b) = (app.outline[k].as_vec2(), app.outline[(k + 1) % n].as_vec2());
+            let d = (b - a).normalize_or_zero();
+            let side = glam::Vec2::new(-d.y, d.x) * 0.12;
+            let ok = s.edge_max(k, false) <= limit + 1e-9;
+            let c = if ok { Rgba::from_rgb(0.16, 0.6, 0.28) } else { Rgba::from_rgb(0.85, 0.22, 0.2) };
+            mesh.quad([a - side, b - side, b + side, a + side].map(|p| p.extend(0.01)), [c; 4], Vec3::Z, false);
+        }
+    }
+    mesh
+}
+
+/// The point of the site's ground under the pointer.
+fn site_pick(app: &RGLightApp, origin: DVec3, dir: DVec3) -> Option<Hit> {
+    let z = app.grid.origin.z;
+    if dir.z.abs() < 1e-12 {
+        return None;
+    }
+    let t = (z - origin.z) / dir.z;
+    let q = origin + dir * t;
+    (t > 0.0 && calc::geometry::contains(&app.outline, q.truncate())).then(|| Hit {
+        what: "Ground".into(),
+        point: q,
+        normal: DVec3::Z,
+        reflectance: None,
+        opening: false,
+        value: None,
+    })
 }
 
 /// What the pointer is over in the 3D view.

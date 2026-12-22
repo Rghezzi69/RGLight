@@ -315,11 +315,22 @@ pub struct Builder {
     sun: bool,
     /// Some room is joined to another by a door or internal opening.
     doors: bool,
+    /// Some room is an outdoor site.
+    outdoor: bool,
 }
 
 impl Builder {
     pub fn new(project_name: &str) -> Self {
-        Self { r: Report::new(project_name), parts: Vec::new(), used: Vec::new(), reflected: (false, false), daylight: false, sun: false, doors: false }
+        Self {
+            r: Report::new(project_name),
+            parts: Vec::new(),
+            used: Vec::new(),
+            reflected: (false, false),
+            daylight: false,
+            sun: false,
+            doors: false,
+            outdoor: false,
+        }
     }
 
     /// Add the pages of the room the app is showing; `name` labels them when the
@@ -330,7 +341,11 @@ impl Builder {
         project_data(r, app);
         if app.result.is_some() {
             plan_page(r, app, Layer::Electric);
-            results(r, app);
+            if app.room.outdoor {
+                site_results(r, app);
+            } else {
+                results(r, app);
+            }
         }
         if app.daylight.is_some() {
             plan_page(r, app, Layer::DaylightFactor);
@@ -357,7 +372,9 @@ impl Builder {
         }
         r.room = None;
         self.used.extend(app.groups.iter().filter(|g| g.enabled).filter_map(|g| g.luminaire));
-        if app.room.interreflections {
+        if app.room.outdoor {
+            // Direct light only: the site notes say so.
+        } else if app.room.interreflections {
             self.reflected.0 = true;
         } else {
             self.reflected.1 = true;
@@ -365,6 +382,7 @@ impl Builder {
         self.daylight |= app.daylight.is_some();
         self.sun |= app.sun.is_some();
         self.doors |= app.joined_doors > 0;
+        self.outdoor |= app.room.outdoor;
         self.parts.push(room_part(app, name));
     }
 
@@ -377,6 +395,9 @@ impl Builder {
         self.used.dedup();
         datasheets(&mut self.r, app, &self.used);
         notes(&mut self.r, self.reflected, self.daylight, self.sun, self.doors);
+        if self.outdoor {
+            site_notes(&mut self.r);
+        }
         self.r.footers();
         self.r
     }
@@ -386,10 +407,30 @@ fn room_part(app: &RGLightApp, name: Option<&str>) -> RoomPart {
     let lum_count = app.luminaires.len();
     let mut rows: Vec<(&'static str, String)> = Vec::new();
     let high = if app.room.slope.is_flat(app.room.height) { String::new() } else { format!(" to {:.2} m", app.room.slope.high) };
-    rows.push(("Room", format!("{:.1} m² floor, {:.2} m{high} high", app.floor_area, app.room.height)));
+    if app.room.outdoor {
+        rows.push(("Site", format!("{:.1} m², outdoors", app.floor_area)));
+    } else {
+        rows.push(("Room", format!("{:.1} m² floor, {:.2} m{high} high", app.floor_area, app.room.height)));
+    }
     rows.push(("Luminaires", format!("{lum_count} in {} group(s)", app.groups.iter().filter(|g| g.enabled).count())));
     if let Some(res) = &app.result {
-        rows.push(("Workplane Ē", format!("{:.0} lx (U₀ {:.2}, Emin {:.0} lx)", res.stats.avg, res.stats.u0, res.stats.min)));
+        let what = if app.room.outdoor { "Ground Ē" } else { "Workplane Ē" };
+        rows.push((what, format!("{:.1} lx (U₀ {:.2}, Emin {:.1} lx)", res.stats.avg, res.stats.u0, res.stats.min)));
+    }
+    if let Some(s) = &app.site {
+        let [before, after] = crate::site::checks(&app.room.site, s);
+        let word = |c: &crate::site::Check| if c.met() { "met" } else { "NOT met" };
+        rows.push((
+            "Obtrusive light",
+            format!(
+                "{}: {:.2} lx before curfew ({}), {:.2} lx after ({})",
+                calc::site::ZONES[app.room.site.zone.min(3)].0,
+                before.value,
+                word(&before),
+                after.value,
+                word(&after)
+            ),
+        ));
     }
     let w = watts(app);
     if let Some(w) = w {
@@ -417,7 +458,7 @@ fn room_part(app: &RGLightApp, name: Option<&str>) -> RoomPart {
         }
         rows.push(("Over a year", text));
     }
-    let checks = app.result.is_some().then(|| {
+    let checks = (app.result.is_some() && !app.room.outdoor).then(|| {
         let checks = standards::check(&crate::results::requirement(app), &crate::results::achieved(app));
         let met = checks.iter().filter(|c| c.outcome == Outcome::Pass).count();
         let made = checks.iter().filter(|c| c.outcome != Outcome::Unknown).count();
@@ -592,25 +633,37 @@ fn project_data(r: &mut Report, app: &RGLightApp) {
         crate::room::RoomShape::LShape => "L-shaped",
         crate::room::RoomShape::Custom => "Custom outline",
     };
-    r.subheading("Room");
-    r.pairs(&[
-        ("Shape", format!("{shape}, {:.2} × {:.2} m overall", hi.x - lo.x, hi.y - lo.y)),
-        ("Floor area", format!("{:.1} m²", app.floor_area)),
-        ("Ceiling", ceiling_text(room)),
-        ("Workplane height", format!("{:.2} m, {:.2} m border", room.workplane, room.margin)),
-        ("Reflectances", format!(
-            "ceiling {:.0} %, walls {:.0} %, floor {:.0} %",
-            room.ceiling_reflectance * 100.0,
-            room.wall_reflectance * 100.0,
-            room.floor_reflectance * 100.0
-        )),
-        ("Maintenance factor", format!("{:.2}", room.maintenance_factor)),
-        ("Reflected light", if room.interreflections { "included (radiosity)".into() } else { "not included (direct light only)".into() }),
-        ("Room type / task", standards::task_label(&room.task)),
-        ("Furniture", format!("{} item(s)", room.furniture.len())),
-    ]);
+    if room.outdoor {
+        r.subheading("Site");
+        r.pairs(&[
+            ("Shape", format!("{shape}, {:.2} × {:.2} m overall", hi.x - lo.x, hi.y - lo.y)),
+            ("Area", format!("{:.1} m²", app.floor_area)),
+            ("Calculation height", format!("{:.2} m, {:.2} m border", room.workplane, room.margin)),
+            ("Maintenance factor", format!("{:.2}", room.maintenance_factor)),
+            ("Light", "direct light only (no reflections outdoors)".into()),
+            ("Environmental zone", crate::site::zone_name(room.site.zone)),
+        ]);
+    } else {
+        r.subheading("Room");
+        r.pairs(&[
+            ("Shape", format!("{shape}, {:.2} × {:.2} m overall", hi.x - lo.x, hi.y - lo.y)),
+            ("Floor area", format!("{:.1} m²", app.floor_area)),
+            ("Ceiling", ceiling_text(room)),
+            ("Workplane height", format!("{:.2} m, {:.2} m border", room.workplane, room.margin)),
+            ("Reflectances", format!(
+                "ceiling {:.0} %, walls {:.0} %, floor {:.0} %",
+                room.ceiling_reflectance * 100.0,
+                room.wall_reflectance * 100.0,
+                room.floor_reflectance * 100.0
+            )),
+            ("Maintenance factor", format!("{:.2}", room.maintenance_factor)),
+            ("Reflected light", if room.interreflections { "included (radiosity)".into() } else { "not included (direct light only)".into() }),
+            ("Room type / task", standards::task_label(&room.task)),
+            ("Furniture", format!("{} item(s)", room.furniture.len())),
+        ]);
+    }
 
-    if !room.openings.is_empty() {
+    if !room.openings.is_empty() && !room.outdoor {
         r.subheading("Windows and rooflights");
         let rows: Vec<Vec<Cell>> = room
             .openings
@@ -649,7 +702,7 @@ fn project_data(r: &mut Report, app: &RGLightApp) {
         );
     }
 
-    if !room.obstructions.is_empty() {
+    if !room.obstructions.is_empty() && !room.outdoor {
         r.subheading("Outside obstructions");
         let rows: Vec<Vec<Cell>> = room
             .obstructions
@@ -697,7 +750,7 @@ fn project_data(r: &mut Report, app: &RGLightApp) {
             cell(count.to_string()),
             cell(flux.map_or("–".into(), |f| format!("{f:.0}"))),
             cell(power.map_or("–".into(), |w| format!("{w:.1}"))),
-            cell(if g.on_ceiling { "ceiling".into() } else { format!("{:.2}", g.mounting_height) }),
+            cell(if g.on_ceiling && !app.room.outdoor { "ceiling".into() } else { format!("{:.2}", g.mounting_height) }),
         ]);
     }
     r.table(
@@ -712,6 +765,15 @@ fn project_data(r: &mut Report, app: &RGLightApp) {
         ],
         &rows,
     );
+    let aimed: Vec<String> = app
+        .groups
+        .iter()
+        .filter(|g| g.aim)
+        .map(|g| format!("{} aimed at ({:.1}, {:.1}, {:.1}) m", g.name, g.aim_point[0], g.aim_point[1], g.aim_point[2]))
+        .collect();
+    if !aimed.is_empty() {
+        r.para(&format!("{}.", aimed.join("; ")), 9.0, BLACK);
+    }
     if total_w > 0.0 {
         r.para(
             &format!(
@@ -1320,6 +1382,67 @@ fn results(r: &mut Report, app: &RGLightApp) {
     r.table(&[col("Requirement", 205.0, Align::Left), col("Required", 95.0, Align::Right), col("Achieved", 95.0, Align::Right), col("Result", 100.0, Align::Right)], &rows);
 }
 
+/// An outdoor site's results: the ground, and the obtrusive light check edge by edge.
+fn site_results(r: &mut Report, app: &RGLightApp) {
+    r.page();
+    r.heading("Results");
+    if let Some(res) = &app.result {
+        let st = &res.stats;
+        let ratio = if st.max > 0.0 { st.min / st.max } else { 0.0 };
+        r.subheading("Illuminance on the ground (maintained)");
+        r.table(
+            &[col("Area", 175.0, Align::Left), col("Ē lx", 64.0, Align::Right), col("Emin lx", 64.0, Align::Right), col("Emax lx", 64.0, Align::Right), col("U₀", 64.0, Align::Right), col("Emin/Emax", 64.0, Align::Right)],
+            &[vec![
+                cell(format!("Ground, {:.2} m", app.room.workplane)),
+                cell(format!("{:.1}", st.avg)),
+                cell(format!("{:.1}", st.min)),
+                cell(format!("{:.1}", st.max)),
+                cell(format!("{:.2}", st.u0)),
+                cell(format!("{ratio:.2}")),
+            ]],
+        );
+    }
+    let Some(s) = &app.site else { return };
+    let site = &app.room.site;
+    r.subheading(&format!("Obtrusive light on the property line (CIE 150, zone {})", calc::site::ZONES[site.zone.min(3)].0));
+    r.para(
+        &format!(
+            "Vertical illuminance on the site boundary, facing into the site, from the ground up to {:.1} m at points {:.1} m apart. \
+             Initial values (no maintenance factor). After curfew counts only the groups marked as still lit then.",
+            site.line_height, site.line_step
+        ),
+        9.0,
+        BLACK,
+    );
+    let n = app.outline.len().min(s.edges);
+    let limits = (calc::site::trespass_limit(site.zone, false), calc::site::trespass_limit(site.zone, true));
+    let mut rows: Vec<Vec<Cell>> = (0..n)
+        .map(|k| {
+            let (b, a) = (s.edge_max(k, false), s.edge_max(k, true));
+            vec![
+                cell(format!("Edge {}", k + 1)),
+                (format!("{b:.2}"), Some(if b <= limits.0 + 1e-9 { PASS } else { FAIL })),
+                (format!("{a:.2}"), Some(if a <= limits.1 + 1e-9 { PASS } else { FAIL })),
+            ]
+        })
+        .collect();
+    rows.push(vec![cell("Limit"), cell(format!("{:.0}", limits.0)), cell(format!("{:.0}", limits.1))]);
+    r.table(&[col("Property line", 215.0, Align::Left), col("Before curfew, highest lx", 140.0, Align::Right), col("After curfew, highest lx", 140.0, Align::Right)], &rows);
+    for c in crate::site::checks(site, s) {
+        let (word, colour) = if c.met() { ("met", PASS) } else { ("NOT met", FAIL) };
+        r.para(&format!("{}: highest {:.2} lx against at most {:.0} lx: {word}.", c.name, c.value, c.limit), 9.0, colour);
+    }
+}
+
+fn site_notes(r: &mut Report) {
+    let s = "Outdoor sites have direct light only, with no light reflected from the ground or buildings. The ground grid follows \
+             the EN 12464-1 spacing rule, which EN 12464-2 shares. Aimed luminaires are turned and tilted so that their downward axis \
+             points at the aiming point. The limits on light falling on neighbouring properties are those of CIE 150's table \
+             for each environmental zone, before and after curfew; they were taken from a summary of the 2003 edition, so \
+             check them against the current edition.";
+    r.para(s, 9.0, BLACK);
+}
+
 /// A data sheet for each luminaire type in `used` (indices into the library).
 fn datasheets(r: &mut Report, app: &RGLightApp, used: &[usize]) {
     for &i in used {
@@ -1524,6 +1647,75 @@ mod tests {
         crate::areas::add_task_areas_on_desks(&mut app.room.areas, &furniture);
         app.recalculate_now();
         app
+    }
+
+    #[test]
+    fn an_outdoor_site_lights_the_ground_and_checks_the_property_line() {
+        // A 20 × 20 m yard with one luminaire on a 6 m pole in the middle.
+        let mut app = sample_app();
+        app.room.furniture.clear();
+        app.room.areas.clear();
+        app.room.outdoor = true;
+        app.room.workplane = 0.0;
+        app.room.margin = 0.0;
+        app.room.length = 20.0;
+        app.room.width = 20.0;
+        app.groups = vec![crate::groups::LuminaireGroup {
+            arrangement: Arrangement::Individual,
+            points: vec![[10.0, 10.0, 0.0]],
+            mounting_height: 6.0,
+            ..crate::groups::LuminaireGroup::individual("Pole", Some(0), 6.0)
+        }];
+        app.recalculate_now();
+        assert!(app.solution.is_none() && app.more.is_none() && app.emergency.is_none(), "outdoors: direct light on the ground only");
+        let res = app.result.as_ref().expect("the ground is lit");
+        // Under the pole: E = I(0) / h², maintained.
+        let l = &app.luminaires[0];
+        assert_eq!(l.position, glam::DVec3::new(10.0, 10.0, 6.0), "a pole is not cut by a ceiling");
+        let expected = l.intensity_toward(glam::DVec3::NEG_Z) / 36.0 * app.room.maintenance_factor;
+        let (under, reflected) = app.illuminance_at(glam::DVec3::new(10.0, 10.0, 0.0), glam::DVec3::Z).unwrap();
+        assert!((under - expected).abs() < 1e-9 * expected.max(1.0) && reflected == 0.0, "{under} vs {expected}");
+        assert!(res.stats.max <= expected * 1.0001 && res.stats.avg > 0.0);
+        // The property line: lit before and after curfew alike, then dark after curfew.
+        let s = app.site.as_ref().expect("the property line is checked");
+        let (before, after) = (s.worst(false).0, s.worst(true).0);
+        assert!(before > 0.0 && (after - before).abs() < 1e-12);
+        app.groups[0].after_curfew = false;
+        app.recalculate_now();
+        let [b, a] = crate::site::checks(&app.room.site, app.site.as_ref().unwrap());
+        assert_eq!(a.value, 0.0);
+        assert!(a.met() && (b.value - before).abs() < 1e-12);
+        // Aimed at the middle of the east edge: that edge gets more light than the west one.
+        app.groups[0].aim = true;
+        app.groups[0].aim_point = [18.0, 10.0, 0.0];
+        app.recalculate_now();
+        let axis = app.luminaires[0].orientation() * glam::DVec3::NEG_Z;
+        assert!(axis.angle_between(glam::DVec3::new(8.0, 0.0, -6.0)) < 1e-6, "aimed: {axis}");
+        let s = app.site.as_ref().unwrap();
+        // The outline runs anticlockwise from (0, 0): edge 2 is x = 20, edge 4 is x = 0.
+        assert!(s.edge_max(1, false) > 2.0 * s.edge_max(3, false), "{} vs {}", s.edge_max(1, false), s.edge_max(3, false));
+        let near = app.illuminance_at(glam::DVec3::new(18.0, 10.0, 0.0), glam::DVec3::Z).unwrap().0;
+        let far = app.illuminance_at(glam::DVec3::new(2.0, 10.0, 0.0), glam::DVec3::Z).unwrap().0;
+        assert!(near > far, "{near} vs {far}");
+        // The report: a site page with the property line, and no indoor check.
+        let all = texts(&layout(&app, "Yard", "2026-12-22"));
+        assert!(all.iter().any(|t| t.contains("Obtrusive light on the property line")));
+        assert!(all.iter().any(|t| t.contains("Pole aimed at (18.0, 10.0, 0.0) m")));
+        assert!(!all.iter().any(|t| t.contains("EN 12464-1 check")));
+        // Saved and opened again: the site, its zone and the aiming are kept.
+        app.room.site.zone = 1;
+        let path = std::env::var_os("RGLIGHT_SITE_PROJECT").map_or_else(|| std::env::temp_dir().join("rglight-site-test.rglight"), Into::into);
+        app.write_project(&path).unwrap();
+        let p = crate::project::ProjectFile::load(&path).unwrap();
+        let (room, groups) = (&p.rooms[0].room, &p.rooms[0].groups);
+        assert!(room.outdoor && room.site.zone == 1 && groups[0].aim && !groups[0].after_curfew);
+        assert_eq!(groups[0].aim_point, [18.0, 10.0, 0.0]);
+        // Back indoors: a 3 m room puts the pole luminaire at its ceiling again.
+        app.room.outdoor = false;
+        app.room.height = 3.0;
+        app.recalculate_now();
+        assert!(app.site.is_none() && app.solution.is_some());
+        assert_eq!(app.luminaires[0].position.z, 3.0);
     }
 
     #[test]

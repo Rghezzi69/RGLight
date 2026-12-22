@@ -29,6 +29,7 @@ pub struct RoomLuminaires {
 /// The luminaires of the enabled groups, never above the ceiling.
 pub fn luminaires(room: &Room, groups: &[LuminaireGroup], outline: &[DVec2], library: &[Arc<LibraryEntry>]) -> RoomLuminaires {
     let ceiling = crate::room::ceiling(room, outline);
+    let outdoor = room.outdoor;
     let mut out = RoomLuminaires { luminaires: Vec::new(), sources: Vec::new(), lowered: 0 };
     for (gi, g) in groups.iter().enumerate() {
         let Some(entry) = g.luminaire.and_then(|i| library.get(i)) else { continue };
@@ -36,18 +37,22 @@ pub fn luminaires(room: &Room, groups: &[LuminaireGroup], outline: &[DVec2], lib
             continue;
         }
         for (pi, p) in g.positions(outline).into_iter().enumerate() {
-            let top = ceiling.at(p);
-            let z = if g.on_ceiling { top } else { g.mounting_height.min(top) };
-            if !g.on_ceiling && g.mounting_height > top + 1e-6 {
+            // Outdoors there is no ceiling: luminaires stand on poles of the mounting height.
+            let on_ceiling = g.on_ceiling && !outdoor;
+            let top = if outdoor { f64::INFINITY } else { ceiling.at(p) };
+            let z = if on_ceiling { top } else { g.mounting_height.min(top) };
+            if !on_ceiling && g.mounting_height > top + 1e-6 {
                 out.lowered += 1;
             }
+            let (rotation_deg, tilt_deg) =
+                if g.aim { calc::site::aim(p.extend(z), DVec3::from(g.aim_point)) } else { (g.rotation_of(pi), g.tilt_deg) };
             out.luminaires.push(LuminaireInstance {
-                rotation_deg: g.rotation_of(pi),
-                tilt_deg: g.tilt_deg,
+                rotation_deg,
+                tilt_deg,
                 // Non-maintained emergency luminaires are dark in normal use.
                 dimming: if g.emergency == crate::emergency::EmergencyMode::NonMaintained { 0.0 } else { g.dimming },
                 // On the ceiling: square to it, so a slope tilts the luminaire with it.
-                mount: if g.on_ceiling { glam::DQuat::from_rotation_arc(DVec3::NEG_Z, ceiling.normal_at(p)) } else { glam::DQuat::IDENTITY },
+                mount: if on_ceiling && !g.aim { glam::DQuat::from_rotation_arc(DVec3::NEG_Z, ceiling.normal_at(p)) } else { glam::DQuat::IDENTITY },
                 ..LuminaireInstance::new(entry.photometry.clone(), p.extend(z))
             });
             out.sources.push((gi, (g.arrangement == Arrangement::Individual).then_some(pi)));

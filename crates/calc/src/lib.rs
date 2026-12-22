@@ -8,6 +8,7 @@
 pub mod annual;
 pub mod sky;
 pub mod emergency;
+pub mod site;
 pub mod ceiling;
 pub mod daylight;
 pub mod floor;

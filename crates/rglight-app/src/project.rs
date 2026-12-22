@@ -27,7 +27,7 @@ const OLD_FORMAT_TAG: &str = "lightplan-project";
 /// 12: overhangs, side fins and blinds.
 /// 13: the sky model for sunlight (Perez or a CIE standard general sky).
 /// 14: emergency lighting (escape routes, safety equipment, emergency luminaires).
-const VERSION: u32 = 15;
+const VERSION: u32 = 16;
 
 #[derive(Serialize, Deserialize)]
 pub struct ProjectFile {
