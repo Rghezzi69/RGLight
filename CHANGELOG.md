@@ -4,6 +4,11 @@ Notable changes to RGLight, newest first. Dates are when the version was release
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
+New since 0.3.0: blinds and shading, sky types, daylight between rooms, emergency lighting, and
+escape signs with the two-luminaire rule. Projects save as version 15, which 0.3.0 cannot open.
+
 - Emergency lighting to EN 1838:2024. A luminaire group can be maintained (lit in normal use and
   in an emergency) or non-maintained (lit only in an emergency, and dark in normal use), with
   its emergency output as a share of normal output. Under "Emergency lighting" a room can be
@@ -46,7 +51,6 @@ Notable changes to RGLight, newest first. Dates are when the version was release
   and diffuse light, instead of a uniform or overcast sky. Results of the year change.
 - New accuracy case TC22 (CIE general skies and the Perez sky). TC20's limit for one hour
   of the year is now 3 %, as the sky between the points of the sky grid is interpolated.
-- Projects save as version 13.
 - Daylight between rooms: daylight passes through doors and internal glazing, as electric
   light does. A point sees the sky, the ground and buildings outside through a window of the
   room next door and the opening between the rooms, the sun shines through both, and the
