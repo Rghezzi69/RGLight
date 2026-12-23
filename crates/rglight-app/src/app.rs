@@ -230,6 +230,8 @@ pub enum Tab {
 pub struct RGLightApp {
     pub library: Vec<Arc<LibraryEntry>>,
     pub selected: Option<usize>,
+    /// The luminaire database window (shared by every project).
+    pub database: crate::database_window::DatabaseWindow,
     pub room: Room,
     pub groups: Vec<LuminaireGroup>,
     /// Every room of the project. The one being edited is `rooms[active_room]`, whose live
@@ -371,6 +373,7 @@ impl RGLightApp {
         let mut app = Self {
             library: Vec::new(),
             selected: None,
+            database: Default::default(),
             grid: CalcGrid::horizontal(room.length, room.width, room.workplane, room.margin, room.spacing),
             room,
             groups: Vec::new(),
@@ -894,21 +897,65 @@ impl RGLightApp {
                         format!("Imported {name} with {} warning(s)", p.warnings.len())
                     };
                     self.log.push((true, msg));
-                    self.library.push(Arc::new(LibraryEntry { path, photometry: Arc::new(p), text }));
-                    let idx = self.library.len() - 1;
-                    self.selected = Some(idx);
-                    // The first luminaire imported gets a starting array; groups without a type take it too.
-                    if self.groups.is_empty() {
-                        self.groups.push(LuminaireGroup::array("Array 1", Some(idx), self.room.height));
-                        self.active_group = Some(0);
-                    } else {
-                        for g in self.groups.iter_mut().filter(|g| g.luminaire.is_none()) {
-                            g.luminaire = Some(idx);
-                        }
+                    if self.database.mirror
+                        && let Some(db) = self.database.db()
+                        && db.index.keep_project_imports
+                        && let Ok(Some(_)) = db.add_parsed(&name, &text, p.clone())
+                    {
+                        let _ = db.save();
                     }
+                    self.add_to_library(path, Arc::new(p), text);
                 }
                 Err(e) => self.log.push((false, format!("{}: {e}", file_name(&path)))),
             }
+        }
+    }
+
+    /// Puts a luminaire in the project (or picks it, if the same file is already there).
+    /// The first one gets a starting array; groups without a luminaire take it too.
+    fn add_to_library(&mut self, path: PathBuf, photometry: Arc<Photometry>, text: String) -> usize {
+        let print = crate::database::fingerprint(&text);
+        let idx = match self.library.iter().position(|e| crate::database::fingerprint(&e.text) == print) {
+            Some(i) => i,
+            None => {
+                self.library.push(Arc::new(LibraryEntry { path, photometry, text }));
+                self.library.len() - 1
+            }
+        };
+        self.selected = Some(idx);
+        if self.groups.is_empty() {
+            self.groups.push(LuminaireGroup::array("Array 1", Some(idx), self.room.height));
+            self.active_group = Some(0);
+        } else {
+            for g in self.groups.iter_mut().filter(|g| g.luminaire.is_none()) {
+                g.luminaire = Some(idx);
+            }
+        }
+        idx
+    }
+
+    /// Puts a luminaire from the database in the project.
+    pub fn use_from_database(&mut self, id: &str) {
+        let Some(db) = self.database.db() else { return };
+        let loaded = db.load(id);
+        let name = db.get(id).map(|e| e.name()).unwrap_or_default();
+        match loaded {
+            Ok((p, text, path)) => {
+                if let Some(e) = db.get_mut(id) {
+                    e.last_used = Some(chrono::Utc::now().timestamp());
+                }
+                let _ = db.save();
+                let before = self.library.len();
+                self.add_to_library(path, p, text);
+                let msg = if self.library.len() > before {
+                    format!("Added {name} from the database")
+                } else {
+                    format!("{name} is already in the project")
+                };
+                self.database.message = Some((true, msg.clone()));
+                self.log.push((true, msg));
+            }
+            Err(e) => self.database.message = Some((false, format!("{name}: {e}"))),
         }
     }
 
@@ -1526,6 +1573,10 @@ impl RGLightApp {
                     ui.close();
                     self.pick_files();
                 }
+                if ui.button("Luminaire database…").clicked() {
+                    ui.close();
+                    self.database.open = true;
+                }
                 if ui.button("Import DXF floor plan…").clicked() {
                     ui.close();
                     self.pick_dxf();
@@ -1641,13 +1692,16 @@ impl RGLightApp {
     }
 
     fn library_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Luminaires");
+        ui.heading("Luminaires in this project");
         ui.horizontal(|ui| {
-            if ui.button("Import…").clicked() {
+            if ui.button("Database…").on_hover_text("Pick from your luminaire database").clicked() {
+                self.database.open = true;
+            }
+            if ui.button("Import files…").clicked() {
                 self.pick_files();
             }
-            ui.label(RichText::new("or drop .ies / .ldt files here").weak());
         });
+        ui.label(RichText::new("or drop .ies / .ldt files here").weak());
         ui.separator();
 
         let mut remove = None;
@@ -2086,7 +2140,20 @@ impl eframe::App for RGLightApp {
             i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect()
         });
         if !dropped.is_empty() {
-            self.import(dropped);
+            // With the database open, luminaire files go into it; anything else to the project.
+            if self.database.open {
+                let (to_db, rest): (Vec<PathBuf>, Vec<PathBuf>) = {
+                    let take = crate::database_window::photometric(&dropped);
+                    let rest = dropped.into_iter().filter(|p| !take.contains(p)).collect();
+                    (take, rest)
+                };
+                if !to_db.is_empty() {
+                    self.database.add_paths(&to_db);
+                }
+                self.import(rest);
+            } else {
+                self.import(dropped);
+            }
         }
         // Closing the window waits for an answer about unsaved changes.
         if ctx.input(|i| i.viewport().close_requested()) && !self.close_confirmed && self.is_modified() {
@@ -2154,8 +2221,12 @@ impl eframe::App for RGLightApp {
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop_overlay")));
             let rect = ctx.content_rect();
             painter.rect_filled(rect, 0.0, Color32::from_black_alpha(160));
-            painter.text(rect.center(), egui::Align2::CENTER_CENTER, "Drop IES / EULUMDAT files to import",
-                egui::FontId::proportional(28.0), Color32::WHITE);
+            let what = if self.database.open {
+                "Drop IES / EULUMDAT files or folders to add them to the database"
+            } else {
+                "Drop IES / EULUMDAT files to import"
+            };
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, what, egui::FontId::proportional(28.0), Color32::WHITE);
         }
 
         egui::Window::new("About RGLight").open(&mut self.show_about).collapsible(false).show(&ctx, |ui| {
@@ -2165,6 +2236,9 @@ impl eframe::App for RGLightApp {
             ui.label("Import photometric files (IES LM-63 and EULUMDAT) from any manufacturer, with no account, registration or catalogue lock-in.");
         });
 
+        if let Some(crate::database_window::Action::Use(id)) = self.database.show(&ctx) {
+            self.use_from_database(&id);
+        }
         self.unsaved_dialog(&ctx);
         if self.close_confirmed {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

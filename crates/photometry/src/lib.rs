@@ -200,6 +200,48 @@ impl Photometry {
         flux
     }
 
+    /// Share of the luminaire flux going below the horizontal (0 to 1), or `None` when the
+    /// photometry is not Type C or has no flux.
+    pub fn downward_fraction(&self) -> Option<f64> {
+        if self.photometric_type != PhotometricType::C {
+            return None;
+        }
+        let (steps_c, steps_g) = (72, 180);
+        let dc = 360.0 / steps_c as f64;
+        let dg = 180.0 / steps_g as f64;
+        let (mut down, mut all) = (0.0, 0.0);
+        for gi in 0..steps_g {
+            let g = (gi as f64 + 0.5) * dg;
+            let band = (g - dg / 2.0).to_radians().cos() - (g + dg / 2.0).to_radians().cos();
+            let ring: f64 = (0..steps_c).map(|ci| self.intensity((ci as f64 + 0.5) * dc, g)).sum::<f64>() * band * dc.to_radians();
+            all += ring;
+            if g < 90.0 {
+                down += ring;
+            }
+        }
+        (all > 0.0).then(|| down / all)
+    }
+
+    /// Beam angle in degrees: twice the angle from the downward axis at which the intensity,
+    /// averaged around the axis, falls to half its peak (the CIE 50 % definition). `None` for
+    /// photometry that is not Type C, has no light, or sends most of its light upwards.
+    pub fn beam_angle(&self) -> Option<f64> {
+        if self.photometric_type != PhotometricType::C {
+            return None;
+        }
+        let ring = |g: f64| (0..72).map(|ci| self.intensity(ci as f64 * 5.0 + 2.5, g)).sum::<f64>() / 72.0;
+        let profile: Vec<(f64, f64)> = (0..=1800).map(|k| k as f64 * 0.1).map(|g| (g, ring(g))).collect();
+        let (g_peak, peak) = profile.iter().copied().fold((0.0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
+        if peak <= 0.0 || g_peak >= 90.0 {
+            return None;
+        }
+        let half = peak / 2.0;
+        let i = profile.iter().position(|&(g, v)| g > g_peak && v < half)?;
+        let ((g0, v0), (g1, v1)) = (profile[i - 1], profile[i]);
+        let g50 = g0 + (v0 - half) / (v0 - v1) * (g1 - g0);
+        Some((2.0 * g50).min(360.0))
+    }
+
     fn fold_h(&self, h: f64) -> f64 {
         if self.photometric_type != PhotometricType::C {
             // Types A/B: data given for 0..+90 only is symmetric about H = 0.
@@ -378,6 +420,22 @@ mod tests {
             luminous_height_m: 0.0,
             warnings: vec![],
         }
+    }
+
+    #[test]
+    fn beam_angle_and_downward_share() {
+        let gammas: Vec<f64> = (0..=180).map(f64::from).collect();
+        // Cosine (Lambertian) downlight: half the peak at 60°, so a 120° beam, all light down.
+        let lambert = grid(vec![0.0], gammas.clone(), |_, g| if g < 90.0 { 1000.0 * g.to_radians().cos() } else { 0.0 }, Symmetry::Rotational);
+        assert!((lambert.beam_angle().unwrap() - 120.0).abs() < 0.5, "{:?}", lambert.beam_angle());
+        assert!((lambert.downward_fraction().unwrap() - 1.0).abs() < 1e-9);
+        // Even in every direction: half the light goes up, half down.
+        let sphere = grid(vec![0.0], gammas.clone(), |_, _| 100.0, Symmetry::Rotational);
+        assert!((sphere.downward_fraction().unwrap() - 0.5).abs() < 0.01);
+        // An uplight has no beam angle.
+        let up = grid(vec![0.0], gammas, |_, g| if g > 90.0 { 500.0 * (-g.to_radians().cos()) } else { 0.0 }, Symmetry::Rotational);
+        assert_eq!(up.beam_angle(), None);
+        assert!(up.downward_fraction().unwrap() < 0.01);
     }
 
     #[test]

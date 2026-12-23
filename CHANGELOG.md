@@ -4,6 +4,18 @@ Notable changes to RGLight, newest first. Dates are when the version was release
 
 ## [Unreleased]
 
+- Luminaire database (File → Luminaire database…, or "Database…" above the project's luminaires): one
+  collection of IES and LDT files for every project. Add files or whole folders with their
+  subfolders (or drop them on the window); RGLight keeps its own copy of each file and skips files
+  it already has. A list you can sort and search, with manufacturer, name, lumens, watts, lm/W, beam
+  angle, the share of light going down, colour temperature and size; filters by manufacturer, kind
+  of light, lumens, favourites, collections and recently used. The details panel shows the figures,
+  a polar curve and every detail in the file, and keeps your own label, tag, notes, favourite and
+  collections. "Use in project" (or a double-click) puts it in the project, which still embeds its
+  own copy of the file. Files imported into a project are kept in the database too (can be
+  switched off).
+- Photometry: beam angle (to half the peak) and the share of light going downwards.
+
 ## [0.5.0] - 2026-12-23
 
 - Iso-lines and a grid of values on the plan, the task-area and wall grids under Results, and the

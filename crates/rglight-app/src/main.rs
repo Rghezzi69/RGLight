@@ -5,6 +5,8 @@ mod app;
 mod areas;
 mod emergency;
 mod floor;
+mod database;
+mod database_window;
 mod display;
 mod groups;
 mod history;
@@ -41,7 +43,11 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "RGLight",
         options,
-        Box::new(move |_cc| Ok(Box::new(app::RGLightApp::with_files(files)))),
+        Box::new(move |_cc| {
+            let mut app = app::RGLightApp::with_files(files);
+            app.database.mirror = true;
+            Ok(Box::new(app))
+        }),
     )
 }
 
