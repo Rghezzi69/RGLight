@@ -4,6 +4,8 @@ Notable changes to RGLight, newest first. Dates are when the version was release
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-24
+
 - Quick Calculator (Tools → Quick Calculator…): how many luminaires a rectangular room needs. Enter
   the room (sizes, workplane, suspension, reflectances, maintenance factor), pick a luminaire from
   the project or the database and the average wanted: at least, as near as possible, or at most.
@@ -22,8 +24,6 @@ Notable changes to RGLight, newest first. Dates are when the version was release
   own copy of the file. Files imported into a project are kept in the database too (can be
   switched off).
 - Photometry: beam angle (to half the peak) and the share of light going downwards.
-
-## [0.5.0] - 2026-12-23
 
 - Iso-lines and a grid of values on the plan, the task-area and wall grids under Results, and the
   PDF report. Each can be switched on or off with the false colours. Iso-lines are at round steps or
