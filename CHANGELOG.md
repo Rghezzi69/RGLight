@@ -4,6 +4,13 @@ Notable changes to RGLight, newest first. Dates are when the version was release
 
 ## [Unreleased]
 
+- Quick Calculator (Tools → Quick Calculator…): how many luminaires a rectangular room needs. Enter
+  the room (sizes, workplane, suspension, reflectances, maintenance factor), pick a luminaire from
+  the project or the database and the average wanted: at least, as near as possible, or at most.
+  Rows and columns can be fixed. RGLight's own calculation (direct and reflected light) is run on
+  the layouts, so Ē, Emin, U₀, spacings, spacing-to-height and W/m² are the real figures, not table
+  estimates. Up to three layouts side by side; "Create this room in the project" turns one into a
+  room (the empty starting room, or a new one) with the array placed.
 - Luminaire database (File → Luminaire database…, or "Database…" above the project's luminaires): one
   collection of IES and LDT files for every project. Add files or whole folders with their
   subfolders (or drop them on the window); RGLight keeps its own copy of each file and skips files

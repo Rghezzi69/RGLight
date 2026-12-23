@@ -232,6 +232,8 @@ pub struct RGLightApp {
     pub selected: Option<usize>,
     /// The luminaire database window (shared by every project).
     pub database: crate::database_window::DatabaseWindow,
+    /// The Quick Calculator window.
+    pub quick: crate::quick::QuickWindow,
     pub room: Room,
     pub groups: Vec<LuminaireGroup>,
     /// Every room of the project. The one being edited is `rooms[active_room]`, whose live
@@ -374,6 +376,7 @@ impl RGLightApp {
             library: Vec::new(),
             selected: None,
             database: Default::default(),
+            quick: Default::default(),
             grid: CalcGrid::horizontal(room.length, room.width, room.workplane, room.margin, room.spacing),
             room,
             groups: Vec::new(),
@@ -1617,6 +1620,18 @@ impl RGLightApp {
                     self.redo();
                 }
             });
+            ui.menu_button("Tools", |ui| {
+                if ui.button("Quick Calculator…").on_hover_text("How many luminaires a room needs").clicked() {
+                    ui.close();
+                    let mut q = std::mem::take(&mut self.quick);
+                    q.open_from(self);
+                    self.quick = q;
+                }
+                if ui.button("Luminaire database…").clicked() {
+                    ui.close();
+                    self.database.open = true;
+                }
+            });
             ui.menu_button("Help", |ui| {
                 if ui.button("About RGLight").clicked() {
                     ui.close();
@@ -2238,6 +2253,17 @@ impl eframe::App for RGLightApp {
 
         if let Some(crate::database_window::Action::Use(id)) = self.database.show(&ctx) {
             self.use_from_database(&id);
+        }
+        if self.quick.open {
+            let mut q = std::mem::take(&mut self.quick);
+            let action = q.show(&ctx, self);
+            if let Some(crate::quick::QuickAction::CreateRoom(k)) = action
+                && let Some(Ok(o)) = q.answers[k].clone()
+            {
+                let layout = q.layouts[k].clone();
+                self.create_room_from_quick(&q.room, &layout, &o);
+            }
+            self.quick = q;
         }
         self.unsaved_dialog(&ctx);
         if self.close_confirmed {

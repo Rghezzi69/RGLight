@@ -7,6 +7,7 @@ mod emergency;
 mod floor;
 mod database;
 mod database_window;
+mod quick;
 mod display;
 mod groups;
 mod history;
